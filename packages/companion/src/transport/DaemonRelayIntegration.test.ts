@@ -405,19 +405,22 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
     expect(companionTokenReceivedAtRelay).toBe(`fake-jwt-companion-token-for-${sessionId}`);
   });
 
-  it('clears previous inMemoryPrivateKeyPem when attachSession receives a different laptopId without a key', async () => {
-    config.setEnabled(false);
+  it('clears previous inMemoryPrivateKeyPem and disconnects old RelayClient when attachSession receives a different laptopId without a key', async () => {
+    // First connect session s1 with laptopId
     await daemonRelayManager.attachSession({
       sessionId: 'sess-laptop-a',
       relayWssUrl: `ws://127.0.0.1:${relayPort}`,
       authUrl: `http://127.0.0.1:${authPort}`,
-      laptopId: 'laptop-A',
+      laptopId,
       privateKeyPem,
     });
     expect(daemonRelayManager.hasUsableCredentials()).toBe(true);
+    await vi.waitFor(() => {
+      expect(daemonRelayManager.isConnected()).toBe(true);
+    });
+    expect(authRequestCount).toBe(1);
 
-    // Attaching with a different laptopId and no privateKeyPem must drop the old key
-    config.setEnabled(true);
+    // Attaching with a different laptopId and no privateKeyPem must drop the old key and disconnect RelayClient
     await daemonRelayManager.attachSession({
       sessionId: 'sess-laptop-b',
       relayWssUrl: `ws://127.0.0.1:${relayPort}`,
@@ -427,10 +430,11 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
 
     expect(daemonRelayManager.hasUsableCredentials()).toBe(false);
     expect(daemonRelayManager.isConnected()).toBe(false);
+    expect(daemonRelayManager.getStatusDetails().activeSessionId).toBe('sess-laptop-b');
     expect(daemonRelayManager.getStatusDetails().lastError).toContain(
       'Awaiting credentials from VS Code extension'
     );
-    expect(authRequestCount).toBe(0);
+    expect(authRequestCount).toBe(1);
     expect((daemonRelayManager as any).reconnectBackoffTimer).toBeNull();
   });
 

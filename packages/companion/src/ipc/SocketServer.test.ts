@@ -289,7 +289,7 @@ describe('SocketServer', () => {
     const mockRelayManager = {
       attachSession: vi.fn().mockRejectedValue(
         new Error(
-          `Attach failed with Bearer header.payload.signature and token=my_secret_token_99 and ${secretPem}`
+          `Attach failed with Bearer header.payload.signature, Bearer abc+def/123==, and token=my_secret_token_99 and ${secretPem}`
         )
       ),
     } as any;
@@ -316,11 +316,16 @@ describe('SocketServer', () => {
     expect(resp.error).not.toContain('BEGIN PRIVATE KEY');
     expect(resp.error).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7');
     expect(resp.error).not.toContain('header.payload.signature');
+    expect(resp.error).not.toContain('abc+def/123==');
+    expect(resp.error).not.toContain('+def/123==');
     expect(resp.error).not.toContain('my_secret_token_99');
     expect(resp.error).toContain('[REDACTED KEY]');
     expect(resp.error).toContain('token=[REDACTED]');
 
-    // Also verify helper directly on truncated PEMs
+    // Also verify helper directly on base64 bearer tokens and truncated PEMs
+    expect(sanitizeIpcError('Authorization: Bearer abc+def/123==')).toBe(
+      'Authorization: token=[REDACTED]'
+    );
     const truncated = sanitizeIpcError('err -----BEGIN RSA PRIVATE KEY-----\nTRUNCATED');
     expect(truncated).toBe('err [REDACTED KEY]');
   });

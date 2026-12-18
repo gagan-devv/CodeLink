@@ -51,7 +51,7 @@ export function sanitizeErrorMessage(message: string): string {
   return message
     .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, '[REDACTED KEY]')
     .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*/g, '[REDACTED KEY]')
-    .replace(/(?:bearer\s+|token[=:]\s*)[a-zA-Z0-9_\-.]+/gi, 'token=[REDACTED]');
+    .replace(/(?:bearer\s+|token[=:]\s*)[a-zA-Z0-9_\-.+/=]+/gi, 'token=[REDACTED]');
 }
 
 export function getCodeLinkDir(): string {
@@ -333,6 +333,8 @@ export class DaemonRelayManager {
 
     if (this.activeSession && this.activeSession.sessionId !== session.sessionId) {
       this.pairingManager?.invalidateForRelaySession(this.activeSession.sessionId);
+      this.currentToken = null;
+      this.tokenExpiresAt = 0;
     }
 
     const incomingKey = session.privateKeyPem ?? identity?.privateKeyPem;
@@ -493,6 +495,18 @@ export class DaemonRelayManager {
 
     this.isConnecting = true;
     try {
+      if (!this.hasUsableCredentials(this.activeSession)) {
+        if (this.relayClient) {
+          this.relayClient.disconnect();
+          this.relayClient = null;
+        }
+        this.currentToken = null;
+        this.tokenExpiresAt = 0;
+        throw new MissingCredentialsError(
+          'Awaiting credentials from VS Code extension (no key in memory)'
+        );
+      }
+
       const tokenResp = await this.fetchFreshToken();
       const relayUrl = this.activeSession.relayWssUrl || tokenResp.relayWss || this.defaultRelayUrl;
 
@@ -536,6 +550,12 @@ export class DaemonRelayManager {
       this.lastError = sanitized;
       if (err instanceof MissingCredentialsError) {
         this.clearTimers();
+        if (this.relayClient) {
+          this.relayClient.disconnect();
+          this.relayClient = null;
+        }
+        this.currentToken = null;
+        this.tokenExpiresAt = 0;
         if (!this.loggedMissingCredentials) {
           console.warn(`[DaemonRelayManager] ${sanitized}`);
           this.loggedMissingCredentials = true;
