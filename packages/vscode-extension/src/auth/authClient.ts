@@ -1,8 +1,10 @@
 import { logLine } from '../logger';
+import type { KeyManager } from './KeyManager';
 
 export interface AuthFetchOptions extends RequestInit {
   authUrl?: string;
   laptopId?: string;
+  keyManager?: KeyManager;
 }
 
 export interface AuthFetchResponse<T = unknown> {
@@ -47,10 +49,32 @@ export async function authFetch<T = unknown>(
     laptopId = '(none)';
   }
 
+  let headers = options.headers;
+  if (options.keyManager) {
+    const requestPath = new URL(url).pathname;
+    const bodyStr = typeof options.body === 'string' ? options.body : '';
+    const { signature, timestamp, nonce } = await options.keyManager.signRequest(
+      method,
+      requestPath,
+      bodyStr
+    );
+    const existingHeaders =
+      options.headers && typeof options.headers === 'object' && !Array.isArray(options.headers)
+        ? (options.headers as Record<string, string>)
+        : {};
+    headers = {
+      ...existingHeaders,
+      ...(laptopId !== '(none)' ? { 'X-Laptop-Id': laptopId } : {}),
+      'X-Laptop-Sig': signature,
+      'X-Laptop-Ts': timestamp,
+      'X-Laptop-Nonce': nonce,
+    };
+  }
+
   let response: Response;
   const fetchOptions: RequestInit = {
     method: options.method,
-    headers: options.headers,
+    headers,
     body: options.body,
     mode: options.mode,
     credentials: options.credentials,

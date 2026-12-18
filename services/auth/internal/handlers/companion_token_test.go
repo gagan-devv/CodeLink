@@ -107,7 +107,7 @@ func TestCompanionToken_AuthenticationAndAuthorization(t *testing.T) {
 
 	t.Run("negative: unauthenticated request (no LaptopAuth headers) is rejected with 401", func(t *testing.T) {
 		r := gin.New()
-		r.Use(middleware.LaptopAuth(nil))
+		r.Use(middleware.LaptopAuth(nil, nil))
 		r.POST("/v1/sessions/:id/companion-token", handler.CompanionToken)
 
 		req := httptest.NewRequest("POST", "/v1/sessions/"+sessionID+"/companion-token", bytes.NewReader([]byte("{}")))
@@ -127,7 +127,7 @@ func TestCompanionToken_AuthenticationAndAuthorization(t *testing.T) {
 		}, 1*time.Hour)
 
 		r := gin.New()
-		r.Use(middleware.LaptopAuth(nil))
+		r.Use(middleware.LaptopAuth(nil, nil))
 		r.POST("/v1/sessions/:id/companion-token", handler.CompanionToken)
 
 		req := httptest.NewRequest("POST", "/v1/sessions/"+sessionID+"/companion-token", bytes.NewReader([]byte("{}")))

@@ -1,8 +1,25 @@
 import * as vscode from 'vscode';
-import { createSign, generateKeyPairSync } from 'crypto';
+import { createHash, createSign, generateKeyPairSync, randomBytes } from 'crypto';
 
 const PRIVATE_KEY_SECRET = 'codelink.rsa.privateKey';
 const PUBLIC_KEY_SECRET = 'codelink.rsa.publicKey';
+
+export interface SignedRequest {
+  signature: string;
+  timestamp: string;
+  nonce: string;
+}
+
+export function buildCanonicalRequestString(
+  method: string,
+  requestPath: string,
+  timestampMs: string,
+  nonce: string,
+  body: string
+): string {
+  const bodyHashHex = createHash('sha256').update(body, 'utf8').digest('hex');
+  return `${method.toUpperCase()}\n${requestPath}\n${timestampMs}\n${nonce}\n${bodyHashHex}`;
+}
 
 export class KeyManager {
   constructor(private readonly secrets: vscode.SecretStorage) {}
@@ -33,11 +50,15 @@ export class KeyManager {
     return publicKeyPem;
   }
 
-  async signRequest(body: string): Promise<string> {
+  async signRequest(method: string, requestPath: string, body: string): Promise<SignedRequest> {
     const { privateKeyPem } = await this.getOrCreateKeyPair();
+    const timestamp = Date.now().toString();
+    const nonce = randomBytes(16).toString('hex');
+    const canonical = buildCanonicalRequestString(method, requestPath, timestamp, nonce, body);
     const signer = createSign('SHA256');
-    signer.update(body);
-    return signer.sign(privateKeyPem, 'base64');
+    signer.update(canonical);
+    const signature = signer.sign(privateKeyPem, 'base64');
+    return { signature, timestamp, nonce };
   }
 
   async clearKeys(): Promise<void> {

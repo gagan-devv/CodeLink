@@ -25,7 +25,11 @@ describe('SessionManager Auto-Recovery', () => {
 
   beforeEach(() => {
     mockKeyManager = {
-      signRequest: vi.fn(async () => 'fake-sig'),
+      signRequest: vi.fn(async () => ({
+        signature: 'fake-sig',
+        timestamp: '1700000000000',
+        nonce: '0123456789abcdef0123456789abcdef',
+      })),
       getOrCreateKeyPair: vi.fn(async () => ({
         privateKeyPem: 'fake-priv',
         publicKeyPem: 'fake-pub',
@@ -151,7 +155,11 @@ describe('SessionManager.waitForMobile Polling', () => {
 
   beforeEach(() => {
     mockKeyManager = {
-      signRequest: vi.fn(async () => 'fake-sig'),
+      signRequest: vi.fn(async () => ({
+        signature: 'fake-sig',
+        timestamp: '1700000000000',
+        nonce: '0123456789abcdef0123456789abcdef',
+      })),
       getOrCreateKeyPair: vi.fn(async () => ({
         privateKeyPem: 'fake-priv',
         publicKeyPem: 'fake-pub',

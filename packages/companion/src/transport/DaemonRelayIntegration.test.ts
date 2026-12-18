@@ -4,7 +4,7 @@ import * as net from 'net';
 import * as path from 'path';
 import * as os from 'os';
 import WebSocket, { WebSocketServer } from 'ws';
-import { generateKeyPairSync, createSign, createVerify } from 'crypto';
+import { generateKeyPairSync, createHash, createVerify } from 'crypto';
 import sodium from 'libsodium-wrappers';
 import {
   buildTerminalEnvelope,
@@ -62,6 +62,8 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
       if (req.method === 'POST' && req.url?.startsWith('/v1/sessions/') && req.url.endsWith('/companion-token')) {
         const reqLaptopId = req.headers['x-laptop-id'] as string;
         const reqSig = req.headers['x-laptop-sig'] as string;
+        const reqTs = req.headers['x-laptop-ts'] as string;
+        const reqNonce = req.headers['x-laptop-nonce'] as string;
 
         let body = '';
         req.on('data', (chunk) => {
@@ -70,7 +72,7 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
 
         req.on('end', () => {
           // Verify Laptop Auth
-          if (!reqLaptopId || !reqSig) {
+          if (!reqLaptopId || !reqSig || !reqTs || !reqNonce) {
             res.writeHead(401, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ error: 'Missing laptop auth headers' }));
           }
@@ -80,8 +82,10 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
             return res.end(JSON.stringify({ error: 'Unknown laptop id' }));
           }
 
+          const bodyHashHex = createHash('sha256').update(body, 'utf8').digest('hex');
+          const canonical = `POST\n${req.url}\n${reqTs}\n${reqNonce}\n${bodyHashHex}`;
           const verifier = createVerify('SHA256');
-          verifier.update(body);
+          verifier.update(canonical);
           const valid = verifier.verify(publicKeyPem, reqSig, 'base64');
           if (!valid) {
             res.writeHead(401, { 'Content-Type': 'application/json' });

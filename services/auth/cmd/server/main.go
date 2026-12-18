@@ -87,7 +87,7 @@ func main() {
 	{
 		sessions.POST("/:id/join", sessionHandler.Join)
 
-		authed := sessions.Group("", middleware.LaptopAuth(laptopRepo))
+		authed := sessions.Group("", middleware.LaptopAuth(laptopRepo, middleware.NewRedisNonceStore(redisClient)))
 		authed.POST("", sessionHandler.Create)
 		authed.GET("/:id/status", sessionHandler.Status)
 		authed.POST("/:id/companion-token", sessionHandler.CompanionToken)
