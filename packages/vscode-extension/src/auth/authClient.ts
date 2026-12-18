@@ -16,6 +16,27 @@ export interface AuthFetchResponse<T = unknown> {
   json(): Promise<T>;
 }
 
+function resolveSignableBody(body: RequestInit['body']): string {
+  if (body === undefined || body === null) {
+    return '';
+  }
+  if (typeof body === 'string') {
+    return body;
+  }
+  if (body instanceof Uint8Array) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(body);
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Cannot sign request body: invalid UTF-8 Uint8Array (${reason})`);
+    }
+  }
+  const typeName = typeof body === 'object' ? (body.constructor?.name ?? 'object') : typeof body;
+  throw new Error(
+    `Cannot sign unsupported non-string request body type (${typeName}); expected string, Uint8Array, or empty body`
+  );
+}
+
 /**
  * Wraps all HTTP calls to the auth service.
  * Logs method, full URL, status, response body (truncated to 500 chars),
@@ -52,7 +73,7 @@ export async function authFetch<T = unknown>(
   let headers = options.headers;
   if (options.keyManager) {
     const requestPath = new URL(url).pathname;
-    const bodyStr = typeof options.body === 'string' ? options.body : '';
+    const bodyStr = resolveSignableBody(options.body);
     const { signature, timestamp, nonce } = await options.keyManager.signRequest(
       method,
       requestPath,
