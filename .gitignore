@@ -25,6 +25,8 @@ services/relay/bin/
 
 # Env files
 infra/.env
+infra/prod/.env
+infra/prod/secrets/
 *.pem
 
 # Expo / React Native
