@@ -252,9 +252,7 @@ export class TerminalStatusBar {
 
     const nodeCheck = validateNodePath(nodeBin);
     if (!nodeCheck.valid) {
-      vscode.window.showErrorMessage(
-        nodeCheck.error || `Invalid nodePath configured: ${nodeBin}`
-      );
+      vscode.window.showErrorMessage(nodeCheck.error || `Invalid nodePath configured: ${nodeBin}`);
       return false;
     }
 
