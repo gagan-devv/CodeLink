@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gagan-devv/codelink/services/auth/internal/crypto"
 	"github.com/gagan-devv/codelink/services/auth/internal/domain"
+	"github.com/gagan-devv/codelink/services/auth/internal/repository"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 )
@@ -76,7 +78,18 @@ func isValidHexNonce(nonce string) bool {
 	return true
 }
 
+// LaptopAuth authenticates signed laptop requests using the system clock.
 func LaptopAuth(laptopRepo LaptopLookup, nonceStore NonceStore) gin.HandlerFunc {
+	return LaptopAuthWithClock(laptopRepo, nonceStore, time.Now)
+}
+
+// LaptopAuthWithClock authenticates signed laptop requests using the provided clock function.
+// If now is nil, it defaults to time.Now.
+func LaptopAuthWithClock(laptopRepo LaptopLookup, nonceStore NonceStore, now func() time.Time) gin.HandlerFunc {
+	if now == nil {
+		now = time.Now
+	}
+
 	return func(c *gin.Context) {
 		laptopID := c.GetHeader("X-Laptop-Id")
 		sigB64 := c.GetHeader("X-Laptop-Sig")
@@ -108,9 +121,12 @@ func LaptopAuth(laptopRepo LaptopLookup, nonceStore NonceStore) gin.HandlerFunc 
 			return
 		}
 
-		diffMs := time.Now().UnixMilli() - tsMs
-		if diffMs < 0 {
-			diffMs = -diffMs
+		nowMs := now().UnixMilli()
+		var diffMs int64
+		if nowMs >= tsMs {
+			diffMs = nowMs - tsMs
+		} else {
+			diffMs = tsMs - nowMs
 		}
 		if diffMs > maxTimestampSkewMs {
 			reason := "timestamp expired"
@@ -132,25 +148,60 @@ func LaptopAuth(laptopRepo LaptopLookup, nonceStore NonceStore) gin.HandlerFunc 
 			return
 		}
 
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
-		body, err := io.ReadAll(c.Request.Body)
-		if err != nil {
-			reason := "failed to read body"
-			log.Printf("session auth failed: status=400 laptopId=%s reason=%s\n", laptopID, reason)
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-				"error":  "failed to read body or body exceeded 1MB limit",
+		var body []byte
+		if c.Request.Body == nil {
+			body = []byte{}
+			c.Request.Body = io.NopCloser(bytes.NewReader(nil))
+		} else {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+			body, err = io.ReadAll(c.Request.Body)
+			if err != nil {
+				reason := "failed to read body"
+				log.Printf("session auth failed: status=400 laptopId=%s reason=%s\n", laptopID, reason)
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+					"error":  "failed to read body or body exceeded 1MB limit",
+					"reason": reason,
+				})
+				return
+			}
+			c.Request.Body = io.NopCloser(bytes.NewReader(body))
+		}
+
+		if laptopRepo == nil {
+			reason := "laptop store unavailable"
+			log.Printf("session auth failed: status=503 laptopId=%s reason=%s\n", laptopID, reason)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":  "laptop store unavailable",
 				"reason": reason,
 			})
 			return
 		}
-		c.Request.Body = io.NopCloser(bytes.NewReader(body))
+
+		if nonceStore == nil {
+			reason := "nonce store unavailable"
+			log.Printf("session auth failed: status=503 laptopId=%s reason=%s\n", laptopID, reason)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":  "nonce store unavailable",
+				"reason": reason,
+			})
+			return
+		}
 
 		laptop, err := laptopRepo.GetByID(c.Request.Context(), laptopID)
 		if err != nil {
-			reason := "laptop not found"
-			log.Printf("session auth failed: status=401 laptopId=%s reason=%s\n", laptopID, reason)
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"error":  "unknown laptop",
+			if errors.Is(err, repository.ErrLaptopNotFound) {
+				reason := "laptop not found"
+				log.Printf("session auth failed: status=401 laptopId=%s reason=%s\n", laptopID, reason)
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+					"error":  "unknown laptop",
+					"reason": reason,
+				})
+				return
+			}
+			reason := "laptop store unavailable"
+			log.Printf("session auth failed: status=503 laptopId=%s reason=%s\n", laptopID, reason)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":  "laptop store unavailable",
 				"reason": reason,
 			})
 			return
@@ -180,16 +231,6 @@ func LaptopAuth(laptopRepo LaptopLookup, nonceStore NonceStore) gin.HandlerFunc 
 			log.Printf("session auth failed: status=401 laptopId=%s reason=%s\n", laptopID, reason)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"error":  "signature verification failed",
-				"reason": reason,
-			})
-			return
-		}
-
-		if nonceStore == nil {
-			reason := "nonce store unavailable"
-			log.Printf("session auth failed: status=503 laptopId=%s reason=%s\n", laptopID, reason)
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
-				"error":  "nonce store unavailable",
 				"reason": reason,
 			})
 			return

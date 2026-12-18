@@ -82,6 +82,7 @@ func main() {
 	laptopHandler.SetTrustedProxies(trustedProxies)
 	sessionHandler := handlers.NewSessionHandler(sessionRepo, signer, cfg)
 
+	preAuthLimiter := middleware.NewRateLimiter(300, time.Minute, 10000, trustedProxies)
 	registerLimiter := middleware.NewRateLimiter(10, time.Minute, 10000, trustedProxies)
 	joinLimiter := middleware.NewRateLimiter(30, time.Minute, 10000, trustedProxies)
 	authedLimiter := middleware.NewRateLimiter(60, time.Minute, 10000, trustedProxies)
@@ -106,6 +107,7 @@ func main() {
 		sessions.POST("/:id/join", joinLimiter.Middleware(), sessionHandler.Join)
 
 		authed := sessions.Group("",
+			preAuthLimiter.Middleware(),
 			middleware.LaptopAuth(laptopRepo, middleware.NewRedisNonceStore(redisClient)),
 			authedLimiter.MiddlewareByKey(func(c *gin.Context) string {
 				return c.GetString("laptopID")
