@@ -54,14 +54,28 @@ describe('PtyManager', () => {
       rows: 24,
     });
 
+    // Wait for interactive shell initialization (rc/completion scripts) before spawning jobs
+    const readyPromise = new Promise<void>((resolve) => {
+      let accumulated = '';
+      const sub = session.onData((data) => {
+        accumulated += data;
+        if (accumulated.includes('__PTY_READY__')) {
+          sub.dispose();
+          resolve();
+        }
+      });
+    });
+    session.write("printf '__PTY_%s__\\n' READY\n");
+    await readyPromise;
+
     // Launch a background sleep
     session.write('sleep 60 &\n');
 
-    // Give the shell a moment to spawn the background child
+    // Poll specifically for the spawned sleep child of the session shell
     let childPidRaw = '';
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 30; i++) {
       await new Promise((r) => setTimeout(r, 100));
-      childPidRaw = execSync(`pgrep -P ${session.pid} || true`, {
+      childPidRaw = execSync(`pgrep -P ${session.pid} -x sleep || true`, {
         encoding: 'utf8',
       }).trim();
       if (childPidRaw) break;
@@ -70,20 +84,27 @@ describe('PtyManager', () => {
     expect(childPidRaw).not.toBe('');
     const childPid = childPidRaw.split(/\s+/)[0];
 
-    // Verify child is alive
-    const isAliveBefore = execSync(`kill -0 ${childPid} 2>/dev/null && echo alive || true`, {
+    // Verify child is actively running before session kill
+    const statBefore = execSync(`ps -o stat= -p ${childPid} 2>/dev/null || true`, {
       encoding: 'utf8',
     }).trim();
-    expect(isAliveBefore).toBe('alive');
+    expect(statBefore).not.toBe('');
+    expect(statBefore.startsWith('Z')).toBe(false);
 
     // Terminate session
     await session.kill();
 
-    // Verify child process was terminated and is no longer running
-    await new Promise((r) => setTimeout(r, 400));
-    const isAliveAfter = execSync(`kill -0 ${childPid} 2>/dev/null && echo alive || true`, {
+    // Verify child process was terminated and is no longer running (gone or defunct awaiting init reap)
+    await new Promise((r) => setTimeout(r, 200));
+    const statAfter = execSync(`ps -o stat= -p ${childPid} 2>/dev/null || true`, {
       encoding: 'utf8',
     }).trim();
-    expect(isAliveAfter).toBe('');
+    const isRunningAfter = statAfter !== '' && !statAfter.startsWith('Z');
+    expect(isRunningAfter).toBe(false);
+
+    const remainingSleep = execSync(`pgrep -P ${session.pid} -x sleep || true`, {
+      encoding: 'utf8',
+    }).trim();
+    expect(remainingSleep).toBe('');
   });
 });
