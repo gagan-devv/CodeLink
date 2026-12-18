@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
@@ -39,9 +40,18 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
 
   let relayCompanionWs: WebSocket | null = null;
   let relayClientWs: WebSocket | null = null;
+  let tempHome: string;
+  let origHome: string | undefined;
+  let origXdgRuntimeDir: string | undefined;
 
   beforeEach(async () => {
     await sodium.ready;
+
+    origHome = process.env.HOME;
+    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-manual-pipeline-test-'));
+    process.env.HOME = tempHome;
+    process.env.XDG_RUNTIME_DIR = tempHome;
 
     const rsaKeys = generateKeyPairSync('rsa', {
       modulusLength: 2048,
@@ -117,10 +127,7 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
     ptyManager = new PtyManager();
     sessionTable = new SessionTable(ptyManager, { maxSessions: 5 });
 
-    const tempStorePath = path.join(
-      os.tmpdir(),
-      `manual_devices_${Date.now()}_${Math.random().toString(36).slice(2)}.json`
-    );
+    const tempStorePath = path.join(tempHome, 'paired_devices.json');
     deviceStore = new PairedDeviceStore(tempStorePath);
     const phoneKeys = sodium.crypto_kx_keypair();
     deviceStore.addDevice({
@@ -153,13 +160,28 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
     }
     if (relayCompanionWs) {
       relayCompanionWs.close();
+      relayCompanionWs = null;
     }
     if (relayClientWs) {
       relayClientWs.close();
+      relayClientWs = null;
     }
     await new Promise<void>((resolve) => relayWss.close(() => resolve()));
     await new Promise<void>((resolve) => relayHttpServer.close(() => resolve()));
     await new Promise<void>((resolve) => authServer.close(() => resolve()));
+
+    vi.restoreAllMocks();
+    if (origHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = origHome;
+    }
+    if (origXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
+    }
+    fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
   it('runs complete flow: phone connects -> attaches to session -> sends input to real PTY -> PTY executes -> output flows back to phone', async () => {

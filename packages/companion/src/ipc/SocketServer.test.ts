@@ -1,30 +1,62 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import { SocketServer } from './SocketServer';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { SocketServer, sanitizeIpcError } from './SocketServer';
 import { CompanionConfig } from '../service/CompanionConfig';
 import { SessionTable } from '../session/SessionTable';
 import { PtyManager } from '../pty/PtyManager';
 import { AuditLogger } from '../audit/AuditLogger';
+import { PairingManager } from '../crypto/PairingManager';
+import { PairedDeviceStore } from '../auth/PairedDeviceStore';
+import {
+  DaemonRelayManager,
+  getActiveSessionFilePath,
+  getLaptopIdentityFilePath,
+} from '../transport/DaemonRelayManager';
+import sodium from 'libsodium-wrappers';
 import * as net from 'net';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 describe('SocketServer', () => {
-  const testDir = path.join(process.cwd(), 'scratch-socket-test');
-  const testSock = path.join(testDir, 'test.sock');
+  let testDir: string;
+  let testSock: string;
+  let origHome: string | undefined;
+  let origXdgRuntimeDir: string | undefined;
   let server: SocketServer | null = null;
   let pty: PtyManager | null = null;
+  let relayManager: DaemonRelayManager | null = null;
+
+  beforeEach(() => {
+    origHome = process.env.HOME;
+    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-socket-server-test-'));
+    testSock = path.join(testDir, 'test.sock');
+    process.env.HOME = testDir;
+    process.env.XDG_RUNTIME_DIR = testDir;
+  });
 
   afterEach(async () => {
+    if (relayManager) {
+      await relayManager.shutdown();
+      relayManager = null;
+    }
     if (server) {
       await server.stop();
       server = null;
     }
-    if (fs.existsSync(testSock)) {
-      try {
-        fs.unlinkSync(testSock);
-      } catch {
-        // ignore
-      }
+    if (pty) {
+      pty = null;
+    }
+    vi.restoreAllMocks();
+    if (origHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = origHome;
+    }
+    if (origXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
     }
     if (fs.existsSync(testDir)) {
       try {
@@ -197,5 +229,161 @@ describe('SocketServer', () => {
     // 8. Subsequent list-pending has 0 unapproved requests
     const pendingAfter = await sendCommand({ command: 'list-pending' });
     expect(pendingAfter.data.pending.length).toBe(0);
+  });
+
+  it('validates attach-session arguments strictly', async () => {
+    const config = new CompanionConfig(path.join(testDir, 'config.json'));
+    const mockRelayManager = {
+      attachSession: vi.fn(),
+      hasUsableCredentials: vi.fn(() => true),
+      getStatusDetails: vi.fn(() => ({
+        enabled: false,
+        activeSessionId: null,
+        relayConnected: false,
+        lastError: null,
+      })),
+    } as any;
+
+    server = new SocketServer(
+      testSock,
+      config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockRelayManager
+    );
+    await server.start();
+
+    const emptySessionResp = await sendCommand({
+      command: 'attach-session',
+      args: { sessionId: '   ' },
+    });
+    expect(emptySessionResp.ok).toBe(false);
+    expect(emptySessionResp.error).toContain('sessionId must be a non-empty string');
+
+    const nonStringSessionResp = await sendCommand({
+      command: 'attach-session',
+      args: { sessionId: 12345 },
+    });
+    expect(nonStringSessionResp.ok).toBe(false);
+    expect(nonStringSessionResp.error).toContain('sessionId must be a non-empty string');
+
+    for (const field of ['relayWssUrl', 'authUrl', 'laptopId', 'privateKeyPem'] as const) {
+      const badOptionalResp = await sendCommand({
+        command: 'attach-session',
+        args: { sessionId: 'sess-valid', [field]: { nested: true } },
+      });
+      expect(badOptionalResp.ok).toBe(false);
+      expect(badOptionalResp.error).toContain(`${field} must be a string`);
+    }
+
+    expect(mockRelayManager.attachSession).not.toHaveBeenCalled();
+  });
+
+  it('redacts PEM private key blocks and bearer/token strings from IPC error responses', async () => {
+    const config = new CompanionConfig(path.join(testDir, 'config.json'));
+    const secretPem =
+      '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----';
+    const mockRelayManager = {
+      attachSession: vi.fn().mockRejectedValue(
+        new Error(
+          `Attach failed with Bearer header.payload.signature and token=my_secret_token_99 and ${secretPem}`
+        )
+      ),
+    } as any;
+
+    server = new SocketServer(
+      testSock,
+      config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockRelayManager
+    );
+    await server.start();
+
+    const resp = await sendCommand({
+      command: 'attach-session',
+      args: { sessionId: 'sess-redact', privateKeyPem: secretPem },
+    });
+
+    expect(resp.ok).toBe(false);
+    expect(resp.error).toBeDefined();
+    expect(resp.error).not.toContain('BEGIN PRIVATE KEY');
+    expect(resp.error).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7');
+    expect(resp.error).not.toContain('header.payload.signature');
+    expect(resp.error).not.toContain('my_secret_token_99');
+    expect(resp.error).toContain('[REDACTED KEY]');
+    expect(resp.error).toContain('token=[REDACTED]');
+
+    // Also verify helper directly on truncated PEMs
+    const truncated = sanitizeIpcError('err -----BEGIN RSA PRIVATE KEY-----\nTRUNCATED');
+    expect(truncated).toBe('err [REDACTED KEY]');
+  });
+
+  it('handles attach-session over 0600 socket without writing privateKeyPem to disk and rejects missing key when enabled', async () => {
+    await sodium.ready;
+    const config = new CompanionConfig(path.join(testDir, 'config.json'));
+    const hostKeys = sodium.crypto_kx_keypair();
+    const deviceStore = new PairedDeviceStore(path.join(testDir, 'devices.json'));
+    const pairingManager = new PairingManager(hostKeys, deviceStore);
+    const localPty = new PtyManager();
+    const sessionTable = new SessionTable(localPty, { maxSessions: 4 });
+
+    relayManager = new DaemonRelayManager(config, sessionTable, pairingManager, deviceStore, hostKeys);
+    server = new SocketServer(
+      testSock,
+      config,
+      sessionTable,
+      pairingManager,
+      deviceStore,
+      undefined,
+      undefined,
+      relayManager
+    );
+    await server.start();
+
+    // 1. Disabled attach-session with privateKeyPem persists metadata only (never privateKeyPem)
+    const testPem = '-----BEGIN PRIVATE KEY-----\nTESTKEYMATERIAL\n-----END PRIVATE KEY-----';
+    const attachDisabledResp = await sendCommand({
+      command: 'attach-session',
+      args: {
+        sessionId: 'sess-ipc-ram-only',
+        laptopId: 'laptop-ipc-1',
+        authUrl: 'http://127.0.0.1:9999',
+        relayWssUrl: 'ws://127.0.0.1:9998',
+        privateKeyPem: testPem,
+      },
+    });
+    expect(attachDisabledResp.ok).toBe(true);
+    expect(relayManager.hasUsableCredentials()).toBe(true);
+    expect(fs.existsSync(getLaptopIdentityFilePath())).toBe(false);
+
+    const activeSessionRaw = fs.readFileSync(getActiveSessionFilePath(), 'utf8');
+    expect(activeSessionRaw).not.toContain('privateKeyPem');
+    expect(activeSessionRaw).not.toContain('TESTKEYMATERIAL');
+    expect(fs.statSync(getActiveSessionFilePath()).mode & 0o777).toBe(0o600);
+
+    // 2. Detach clears RAM; then enable + attach-session without key returns clear error
+    const detachResp = await sendCommand({ command: 'detach-session' });
+    expect(detachResp.ok).toBe(true);
+    expect(relayManager.hasUsableCredentials()).toBe(false);
+
+    config.setEnabled(true);
+    const attachNoKeyResp = await sendCommand({
+      command: 'attach-session',
+      args: {
+        sessionId: 'sess-cli-no-key',
+        laptopId: 'laptop-ipc-1',
+      },
+    });
+    expect(attachNoKeyResp.ok).toBe(false);
+    expect(attachNoKeyResp.error).toContain('Awaiting credentials from VS Code extension');
+
+    await sessionTable.closeAll();
   });
 });

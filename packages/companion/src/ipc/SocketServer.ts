@@ -38,6 +38,13 @@ export interface IpcResponse {
   error?: string;
 }
 
+export function sanitizeIpcError(message: string): string {
+  return message
+    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, '[REDACTED KEY]')
+    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*/g, '[REDACTED KEY]')
+    .replace(/(?:bearer\s+|token[=:]\s*)[a-zA-Z0-9_\-.]+/gi, 'token=[REDACTED]');
+}
+
 export class SocketServer {
   private server: net.Server | null = null;
   private startTime = Date.now();
@@ -87,11 +94,14 @@ export class SocketServer {
             try {
               const cmd: IpcCommand = JSON.parse(line);
               const res = await this.handleCommand(cmd);
+              if (res.error) {
+                res.error = sanitizeIpcError(res.error);
+              }
               socket.write(JSON.stringify(res) + '\n');
             } catch (err) {
               const res: IpcResponse = {
                 ok: false,
-                error: err instanceof Error ? err.message : String(err),
+                error: sanitizeIpcError(err instanceof Error ? err.message : String(err)),
               };
               socket.write(JSON.stringify(res) + '\n');
             }
@@ -345,21 +355,52 @@ export class SocketServer {
         if (!this.relayManager) {
           return { ok: false, error: 'Relay manager not configured on daemon' };
         }
-        const sessionId = cmd.args?.sessionId as string;
-        if (!sessionId) {
-          return { ok: false, error: 'sessionId required for attach-session' };
+        const args = cmd.args;
+        if (!args || typeof args.sessionId !== 'string' || args.sessionId.trim().length === 0) {
+          return {
+            ok: false,
+            error: 'Invalid attach-session argument: sessionId must be a non-empty string',
+          };
         }
+        const optionalStringFields = [
+          'relayWssUrl',
+          'authUrl',
+          'laptopId',
+          'privateKeyPem',
+        ] as const;
+        for (const field of optionalStringFields) {
+          const val = args[field];
+          if (val !== undefined && typeof val !== 'string') {
+            return {
+              ok: false,
+              error: `Invalid attach-session argument: ${field} must be a string`,
+            };
+          }
+        }
+        const sessionId = args.sessionId;
         try {
           await this.relayManager.attachSession({
             sessionId,
-            relayWssUrl: cmd.args?.relayWssUrl as string | undefined,
-            authUrl: cmd.args?.authUrl as string | undefined,
-            laptopId: cmd.args?.laptopId as string | undefined,
-            privateKeyPem: cmd.args?.privateKeyPem as string | undefined,
+            relayWssUrl: args.relayWssUrl as string | undefined,
+            authUrl: args.authUrl as string | undefined,
+            laptopId: args.laptopId as string | undefined,
+            privateKeyPem: args.privateKeyPem as string | undefined,
           });
+          if (this.config.isEnabled() && !this.relayManager.hasUsableCredentials()) {
+            return {
+              ok: false,
+              error: sanitizeIpcError(
+                this.relayManager.getStatusDetails().lastError ||
+                  'Companion daemon has no signing key in memory; VS Code extension must attach credentials.'
+              ),
+            };
+          }
           return { ok: true, data: { attached: true, sessionId } };
         } catch (err) {
-          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          return {
+            ok: false,
+            error: sanitizeIpcError(err instanceof Error ? err.message : String(err)),
+          };
         }
       }
 

@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import sodium from 'libsodium-wrappers';
 import { PairingManager, KeyPair } from './PairingManager';
 import { PairedDeviceStore } from '../auth/PairedDeviceStore';
@@ -11,6 +14,9 @@ import { E2EESession } from './E2EESession';
 describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   let hostKeyPair: KeyPair;
   let deviceStore: PairedDeviceStore;
+  let tempHome: string;
+  let origHome: string | undefined;
+  let origXdgRuntimeDir: string | undefined;
 
   beforeAll(async () => {
     await sodium.ready;
@@ -23,7 +29,27 @@ describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   });
 
   beforeEach(() => {
-    deviceStore = new PairedDeviceStore();
+    origHome = process.env.HOME;
+    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
+    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-pairing-replay-test-'));
+    process.env.HOME = tempHome;
+    process.env.XDG_RUNTIME_DIR = tempHome;
+    deviceStore = new PairedDeviceStore(path.join(tempHome, 'paired_devices.json'));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (origHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = origHome;
+    }
+    if (origXdgRuntimeDir === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
+    }
+    fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
   it('enforces exact expiration boundary now >= expiresAt on challenge and pending', () => {
@@ -76,7 +102,7 @@ describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   });
 
   it('repeated approved status polling does not reset replay sequence counter or overwrite session', async () => {
-    const config = new CompanionConfig();
+    const config = new CompanionConfig(path.join(tempHome, 'companion-config.json'));
     config.setEnabled(true);
     const ptyManager = new PtyManager();
     const sessionTable = new SessionTable(ptyManager);
