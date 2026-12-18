@@ -56,6 +56,13 @@ Unlike basic command runners, this is a stateful, interactive terminal supportin
 - We do **not** claim to provide sandboxing, command whitelisting, or workspace isolation for interactive shells. If an approved client sends `rm -rf /`, the host operating system will execute it according to the host user's permissions.
 - **Default OFF**: Remote terminal execution is **strictly disabled by default** on all hosts. To enable access, you must explicitly run `codelink-terminal enable`.
 
+### Workspace Trust & Machine-Scoped Extension Settings
+
+- The VS Code extension settings `codelink.authServiceUrl`, `codelink.relayServiceUrl`, `codelink.terminal.companionPath`, and `codelink.terminal.nodePath` are declared with `"scope": "machine"`.
+- Machine scope means a repository (e.g., via `.vscode/settings.json`) cannot set or override these settings to redirect authentication/relay endpoints or hijack which Node binary or companion script is executed.
+- Additionally, the extension refuses to resolve or spawn any companion or Node binary from an untrusted workspace.
+- A user who needs a different companion path or Node binary must set it in their own **User** settings.
+
 ### End-to-End Encryption (E2EE) & Relay Blindness
 
 - All terminal inputs, keystrokes, and outputs are encrypted end-to-end between the remote device and the local host companion daemon using **XChaCha20-Poly1305 AEAD** via `libsodium`.

@@ -34,28 +34,110 @@ export function formatSafeShellCommand(
   return `${quoteArg(nodeBin)} ${quoteArg(scriptPath)} ${quoteArg(subCmd)}`;
 }
 
+const UNTRUSTED_WORKSPACE_ERROR =
+  'Refusing to execute companion from an untrusted workspace. Trust this workspace or configure codelink.terminal.companionPath in user settings.';
+
+export function isWorkspaceScopedSetting<T>(
+  inspected:
+    | {
+        workspaceValue?: T;
+        workspaceFolderValue?: T;
+        workspaceLanguageValue?: T;
+        workspaceFolderLanguageValue?: T;
+      }
+    | undefined
+): boolean {
+  if (!inspected) return false;
+  return (
+    inspected.workspaceFolderValue !== undefined ||
+    inspected.workspaceValue !== undefined ||
+    inspected.workspaceFolderLanguageValue !== undefined ||
+    inspected.workspaceLanguageValue !== undefined
+  );
+}
+
+export function validateNodePath(nodeBin: string): {
+  valid: boolean;
+  resolved?: string;
+  error?: string;
+} {
+  if (typeof nodeBin !== 'string' || !nodeBin.trim() || nodeBin.includes('\0')) {
+    return {
+      valid: false,
+      error: 'Invalid nodePath: must be a non-empty executable path or command name.',
+    };
+  }
+
+  const trimmed = nodeBin.trim();
+
+  if (path.isAbsolute(trimmed)) {
+    try {
+      const stat = fs.statSync(trimmed);
+      if (!stat.isFile()) {
+        return {
+          valid: false,
+          error: `Configured nodePath is not a file: ${trimmed}`,
+        };
+      }
+      fs.accessSync(trimmed, fs.constants.X_OK);
+      return { valid: true, resolved: trimmed };
+    } catch {
+      return {
+        valid: false,
+        error: `Configured nodePath does not exist or is not executable: ${trimmed}`,
+      };
+    }
+  }
+
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed === '.' || trimmed === '..') {
+    return {
+      valid: false,
+      error: `Invalid nodePath: "${trimmed}" must be an absolute path or a bare command name with no path separators.`,
+    };
+  }
+
+  const pathEnv = process.env.PATH || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, trimmed);
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return { valid: true, resolved: candidate };
+      }
+    } catch {
+      // Continue searching PATH
+    }
+  }
+
+  return {
+    valid: false,
+    error: `Node binary "${trimmed}" was not found or is not executable in PATH.`,
+  };
+}
+
 export function resolveCompanionPath(
   configuredPath?: string,
   workspaceFolders?: readonly vscode.WorkspaceFolder[],
   isTrusted?: boolean,
   extDirname: string = __dirname
 ): { path: string | null; error?: string } {
-  // 1. Explicitly configured path always takes precedence
+  // 1. Reject execution in untrusted workspaces before honouring any configured path
+  if (isTrusted === false) {
+    return {
+      path: null,
+      error: UNTRUSTED_WORKSPACE_ERROR,
+    };
+  }
+
+  // 2. Explicitly configured path takes precedence in trusted workspaces
   if (configuredPath && configuredPath.trim()) {
     const trimmed = configuredPath.trim();
     if (fs.existsSync(trimmed)) {
       return { path: trimmed };
     }
     return { path: null, error: `Configured companion path does not exist: ${trimmed}` };
-  }
-
-  // 2. Reject repo-built path execution in untrusted workspaces
-  if (isTrusted === false) {
-    return {
-      path: null,
-      error:
-        'Refusing to execute companion from an untrusted workspace. Trust this workspace or configure codelink.terminal.companionPath.',
-    };
   }
 
   // 3. Search in trusted workspace folders
@@ -114,8 +196,12 @@ export class TerminalStatusBar {
 
   public getCompanionScriptPath(): string | null {
     const config = vscode.workspace.getConfiguration('codelink');
-    const configuredPath = config.get<string>('terminal.companionPath');
     const isTrusted = vscode.workspace.isTrusted;
+    const companionInspect = config.inspect?.<string>('terminal.companionPath');
+    if (isTrusted === false && isWorkspaceScopedSetting(companionInspect)) {
+      return null;
+    }
+    const configuredPath = config.get<string>('terminal.companionPath');
     const res = resolveCompanionPath(
       configuredPath,
       vscode.workspace.workspaceFolders,
@@ -127,9 +213,20 @@ export class TerminalStatusBar {
 
   public async startCompanionDaemon(): Promise<boolean> {
     const config = vscode.workspace.getConfiguration('codelink');
-    const configuredPath = config.get<string>('terminal.companionPath');
-    const nodeBin = config.get<string>('terminal.nodePath', 'node') || 'node';
     const isTrusted = vscode.workspace.isTrusted;
+    const companionInspect = config.inspect?.<string>('terminal.companionPath');
+    const nodeInspect = config.inspect?.<string>('terminal.nodePath');
+
+    if (
+      isTrusted === false &&
+      (isWorkspaceScopedSetting(companionInspect) || isWorkspaceScopedSetting(nodeInspect))
+    ) {
+      vscode.window.showErrorMessage(UNTRUSTED_WORKSPACE_ERROR);
+      return false;
+    }
+
+    const configuredPath = config.get<string>('terminal.companionPath');
+    const nodeBin = (config.get<string>('terminal.nodePath', 'node') || 'node').trim();
 
     const resolved = resolveCompanionPath(
       configuredPath,
@@ -150,6 +247,14 @@ export class TerminalStatusBar {
       } else {
         vscode.window.showErrorMessage(msg);
       }
+      return false;
+    }
+
+    const nodeCheck = validateNodePath(nodeBin);
+    if (!nodeCheck.valid) {
+      vscode.window.showErrorMessage(
+        nodeCheck.error || `Invalid nodePath configured: ${nodeBin}`
+      );
       return false;
     }
 
@@ -236,7 +341,12 @@ export class TerminalStatusBar {
 
   public async showLocalCliCommands(): Promise<void> {
     const config = vscode.workspace.getConfiguration('codelink');
-    const nodeBin = config.get<string>('terminal.nodePath', 'node') || 'node';
+    const isTrusted = vscode.workspace.isTrusted;
+    const nodeInspect = config.inspect?.<string>('terminal.nodePath');
+    const nodeBin =
+      isTrusted === false && isWorkspaceScopedSetting(nodeInspect)
+        ? 'node'
+        : config.get<string>('terminal.nodePath', 'node') || 'node';
     const scriptPath =
       this.getCompanionScriptPath() || 'packages/companion/dist/bin/codelink-terminal.js';
 
