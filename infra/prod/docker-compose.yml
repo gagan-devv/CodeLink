@@ -1,0 +1,117 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=30
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-codelink}
+      POSTGRES_USER: ${POSTGRES_USER:-codelink}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -p 5432 -U $${POSTGRES_USER:-codelink} -d $${POSTGRES_DB:-codelink}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: docker.io/library/redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 192m
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  auth:
+    build:
+      context: ../../services/auth
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "${CODELINK_UID:-1000}:${CODELINK_GID:-1000}"
+    env_file: .env
+    environment:
+      PORT: "8081"
+      AUTH_PORT: "8081"
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ./secrets/auth_private_key.pem:/run/secrets/auth_private_key.pem:ro
+    entrypoint:
+      [
+        "/bin/sh",
+        "-c",
+        "export AUTH_PRIVATE_KEY_PEM=\"$$(cat /run/secrets/auth_private_key.pem)\"; exec ./auth-service",
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  relay:
+    build:
+      context: ../../services/relay
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "${CODELINK_UID:-1000}:${CODELINK_GID:-1000}"
+    env_file: .env
+    environment:
+      PORT: "8082"
+      RELAY_PORT: "8082"
+    ports:
+      - "127.0.0.1:8082:8082"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - ./secrets/auth_public_key.pem:/run/secrets/auth_public_key.pem:ro
+    entrypoint:
+      [
+        "/bin/sh",
+        "-c",
+        "export AUTH_PUBLIC_KEY_PEM=\"$$(cat /run/secrets/auth_public_key.pem)\"; exec ./relay-service",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8082/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  pg_data:
+  redis_data:
