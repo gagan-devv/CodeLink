@@ -1,7 +1,24 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { SessionManager } from './SessionManager';
 import { KeyManager } from './KeyManager';
 import { LaptopIdentity } from './LaptopIdentity';
+import { TerminalCompanionClient } from '../terminal/TerminalCompanionClient';
+
+const { mockAppendLine, homedirState } = vi.hoisted(() => ({
+  mockAppendLine: vi.fn(),
+  homedirState: { value: '' },
+}));
+
+vi.mock('os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('os')>();
+  return {
+    ...actual,
+    homedir: () => homedirState.value || process.env.HOME || actual.homedir(),
+  };
+});
 
 vi.mock('vscode', () => ({
   workspace: {
@@ -11,19 +28,50 @@ vi.mock('vscode', () => ({
   },
   window: {
     createOutputChannel: vi.fn(() => ({
-      appendLine: vi.fn(),
+      appendLine: mockAppendLine,
       dispose: vi.fn(),
     })),
   },
 }));
 
+function collectFilesRecursively(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const results: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFilesRecursively(full));
+    } else {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
 describe('SessionManager Auto-Recovery', () => {
   let mockKeyManager: KeyManager;
   let mockLaptopIdentity: LaptopIdentity;
+  let mockCompanionClient: TerminalCompanionClient;
   let sessionManager: SessionManager;
+  let tempRoot: string;
+  let tempHome: string;
+  let tempRuntimeDir: string;
   const originalFetch = global.fetch;
+  const originalHome = process.env.HOME;
+  const originalXdg = process.env.XDG_RUNTIME_DIR;
 
   beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-sm-recovery-'));
+    tempHome = path.join(tempRoot, 'home');
+    tempRuntimeDir = path.join(tempRoot, 'run');
+    fs.mkdirSync(tempHome, { recursive: true });
+    fs.mkdirSync(tempRuntimeDir, { recursive: true });
+    homedirState.value = tempHome;
+    process.env.HOME = tempHome;
+    process.env.XDG_RUNTIME_DIR = tempRuntimeDir;
+    mockAppendLine.mockClear();
+
     mockKeyManager = {
       signRequest: vi.fn(async () => ({
         signature: 'fake-sig',
@@ -47,12 +95,35 @@ describe('SessionManager Auto-Recovery', () => {
       getStoredAuthUrl: vi.fn(() => 'http://localhost:8081'),
     } as unknown as LaptopIdentity;
 
-    sessionManager = new SessionManager(mockKeyManager, 'lap-initial-123', mockLaptopIdentity);
+    mockCompanionClient = {
+      isDaemonAvailable: vi.fn(async () => false),
+      sendCommand: vi.fn(async () => ({ ok: true })),
+    } as unknown as TerminalCompanionClient;
+
+    sessionManager = new SessionManager(
+      mockKeyManager,
+      'lap-initial-123',
+      mockLaptopIdentity,
+      mockCompanionClient
+    );
   });
 
   afterEach(() => {
+    sessionManager.dispose();
     global.fetch = originalFetch;
+    if (originalHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = originalHome;
+    }
+    if (originalXdg === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = originalXdg;
+    }
     vi.restoreAllMocks();
+    homedirState.value = '';
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
   it('creates session successfully on first attempt', async () => {
@@ -150,10 +221,26 @@ describe('SessionManager Auto-Recovery', () => {
 describe('SessionManager.waitForMobile Polling', () => {
   let mockKeyManager: KeyManager;
   let mockLaptopIdentity: LaptopIdentity;
+  let mockCompanionClient: TerminalCompanionClient;
   let sessionManager: SessionManager;
+  let tempRoot: string;
+  let tempHome: string;
+  let tempRuntimeDir: string;
   const originalFetch = global.fetch;
+  const originalHome = process.env.HOME;
+  const originalXdg = process.env.XDG_RUNTIME_DIR;
 
   beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-sm-poll-'));
+    tempHome = path.join(tempRoot, 'home');
+    tempRuntimeDir = path.join(tempRoot, 'run');
+    fs.mkdirSync(tempHome, { recursive: true });
+    fs.mkdirSync(tempRuntimeDir, { recursive: true });
+    homedirState.value = tempHome;
+    process.env.HOME = tempHome;
+    process.env.XDG_RUNTIME_DIR = tempRuntimeDir;
+    mockAppendLine.mockClear();
+
     mockKeyManager = {
       signRequest: vi.fn(async () => ({
         signature: 'fake-sig',
@@ -177,14 +264,37 @@ describe('SessionManager.waitForMobile Polling', () => {
       getStoredAuthUrl: vi.fn(() => 'http://localhost:8081'),
     } as unknown as LaptopIdentity;
 
-    sessionManager = new SessionManager(mockKeyManager, 'lap-initial-123', mockLaptopIdentity);
+    mockCompanionClient = {
+      isDaemonAvailable: vi.fn(async () => false),
+      sendCommand: vi.fn(async () => ({ ok: true })),
+    } as unknown as TerminalCompanionClient;
+
+    sessionManager = new SessionManager(
+      mockKeyManager,
+      'lap-initial-123',
+      mockLaptopIdentity,
+      mockCompanionClient
+    );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     sessionManager.dispose();
+    await Promise.resolve();
     global.fetch = originalFetch;
+    if (originalHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = originalHome;
+    }
+    if (originalXdg === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = originalXdg;
+    }
     vi.useRealTimers();
     vi.restoreAllMocks();
+    homedirState.value = '';
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
   it('pending twice then active resolves with active session', async () => {
@@ -293,5 +403,200 @@ describe('SessionManager.waitForMobile Polling', () => {
 
     await vi.advanceTimersByTimeAsync(5000);
     expect(callCount).toBe(1);
+  });
+});
+
+describe('SessionManager Key-Off-Disk & Companion Sync (M2)', () => {
+  const TEST_PRIVATE_KEY = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----';
+  let mockKeyManager: KeyManager;
+  let mockLaptopIdentity: LaptopIdentity;
+  let mockCompanionClient: TerminalCompanionClient;
+  let sessionManager: SessionManager;
+  let tempRoot: string;
+  let tempHome: string;
+  let tempRuntimeDir: string;
+  const originalFetch = global.fetch;
+  const originalHome = process.env.HOME;
+  const originalXdg = process.env.XDG_RUNTIME_DIR;
+
+  beforeEach(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-sm-m2-'));
+    tempHome = path.join(tempRoot, 'home');
+    tempRuntimeDir = path.join(tempRoot, 'run');
+    fs.mkdirSync(tempHome, { recursive: true });
+    fs.mkdirSync(tempRuntimeDir, { recursive: true });
+    homedirState.value = tempHome;
+    process.env.HOME = tempHome;
+    process.env.XDG_RUNTIME_DIR = tempRuntimeDir;
+    mockAppendLine.mockClear();
+
+    mockKeyManager = {
+      signRequest: vi.fn(async () => ({
+        signature: 'fake-sig',
+        timestamp: '1700000000000',
+        nonce: '0123456789abcdef0123456789abcdef',
+      })),
+      getOrCreateKeyPair: vi.fn(async () => ({
+        privateKeyPem: TEST_PRIVATE_KEY,
+        publicKeyPem: '-----BEGIN PUBLIC KEY-----\nFAKEPUB\n-----END PUBLIC KEY-----',
+      })),
+      getPublicKeyPem: vi.fn(async () => 'fake-pub'),
+      clearKeys: vi.fn(async () => {}),
+    } as unknown as KeyManager;
+
+    mockLaptopIdentity = {
+      ensureRegistered: vi.fn(async () => 'lap-m2-123'),
+      reRegister: vi.fn(async () => 'lap-m2-456'),
+      resetIdentity: vi.fn(async () => {}),
+      clearIdentity: vi.fn(async () => {}),
+      getLaptopId: vi.fn(() => 'lap-m2-123'),
+      getStoredAuthUrl: vi.fn(() => 'http://localhost:8081'),
+    } as unknown as LaptopIdentity;
+
+    mockCompanionClient = {
+      isDaemonAvailable: vi.fn(async () => true),
+      sendCommand: vi.fn(async () => ({ ok: true })),
+    } as unknown as TerminalCompanionClient;
+
+    sessionManager = new SessionManager(
+      mockKeyManager,
+      'lap-m2-123',
+      mockLaptopIdentity,
+      mockCompanionClient
+    );
+  });
+
+  afterEach(() => {
+    sessionManager.dispose();
+    global.fetch = originalFetch;
+    if (originalHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = originalHome;
+    }
+    if (originalXdg === undefined) {
+      delete process.env.XDG_RUNTIME_DIR;
+    } else {
+      process.env.XDG_RUNTIME_DIR = originalXdg;
+    }
+    vi.restoreAllMocks();
+    homedirState.value = '';
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('syncActiveSession() returns false when no active session exists', async () => {
+    const synced = await sessionManager.syncActiveSession();
+    expect(synced).toBe(false);
+    expect(mockCompanionClient.sendCommand).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(tempHome, '.codelink'))).toBe(false);
+  });
+
+  it('waitForMobile() and syncActiveSession() never write laptop_identity.json or any private key to disk, write 0600 metadata-only active_session.json, and send privateKeyPem over IPC', async () => {
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_secret_123' }),
+    })) as any;
+
+    const session = await sessionManager.waitForMobile('sess_m2_1');
+    expect(session.sessionId).toBe('sess_m2_1');
+
+    // Explicitly await syncActiveSession() to ensure all disk & IPC ops are complete
+    const resynced = await sessionManager.syncActiveSession();
+    expect(resynced).toBe(true);
+
+    const codelinkDir = path.join(tempHome, '.codelink');
+    const dirStat = fs.statSync(codelinkDir);
+    expect(dirStat.mode & 0o777).toBe(0o700);
+
+    expect(fs.existsSync(path.join(codelinkDir, 'laptop_identity.json'))).toBe(false);
+
+    const sessionPath = path.join(codelinkDir, 'active_session.json');
+    expect(fs.existsSync(sessionPath)).toBe(true);
+    const fileStat = fs.statSync(sessionPath);
+    expect(fileStat.mode & 0o777).toBe(0o600);
+
+    const written = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(written).sort()).toEqual([
+      'authUrl',
+      'laptopId',
+      'relayWssUrl',
+      'sessionId',
+      'updatedAt',
+    ]);
+    expect(written.sessionId).toBe('sess_m2_1');
+    expect(written.relayWssUrl).toBe('ws://localhost:8082/ws');
+    expect(written.authUrl).toBe('http://localhost:8081');
+    expect(written.laptopId).toBe('lap-m2-123');
+    expect(typeof written.updatedAt).toBe('number');
+    expect(written.privateKeyPem).toBeUndefined();
+    expect(written.laptopToken).toBeUndefined();
+
+    // Verify zero files under tempHome contain any private key material or laptopToken
+    for (const file of collectFilesRecursively(tempHome)) {
+      const contents = fs.readFileSync(file, 'utf8');
+      expect(contents).not.toContain('privateKeyPem');
+      expect(contents).not.toContain('BEGIN PRIVATE KEY');
+      expect(contents).not.toContain('BEGIN RSA PRIVATE KEY');
+      expect(contents).not.toContain('tok_secret_123');
+    }
+
+    // Verify privateKeyPem was delivered via attach-session IPC
+    expect(mockCompanionClient.sendCommand).toHaveBeenCalledWith({
+      command: 'attach-session',
+      args: {
+        sessionId: 'sess_m2_1',
+        relayWssUrl: 'ws://localhost:8082/ws',
+        authUrl: 'http://localhost:8081',
+        laptopId: 'lap-m2-123',
+        privateKeyPem: TEST_PRIVATE_KEY,
+      },
+    });
+  });
+
+  it('logs a warning when legacy laptop_identity.json exists without deleting or overwriting it', async () => {
+    mockAppendLine.mockClear();
+    const codelinkDir = path.join(tempHome, '.codelink');
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+    const legacyContent = JSON.stringify({ laptopId: 'old', privateKeyPem: 'legacy-key' });
+    fs.writeFileSync(legacyPath, legacyContent, { mode: 0o600, encoding: 'utf8' });
+
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_legacy_123' }),
+    })) as any;
+
+    await sessionManager.waitForMobile('sess_legacy');
+    await sessionManager.syncActiveSession();
+
+    expect(mockAppendLine).toHaveBeenCalledWith(
+      '[WARN] Legacy plaintext ~/.codelink/laptop_identity.json detected; CodeLink no longer reads or writes private keys to disk. You may safely delete this file.'
+    );
+    expect(fs.existsSync(legacyPath)).toBe(true);
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyContent);
+  });
+
+  it('isolates default TerminalCompanionClient socket path via XDG_RUNTIME_DIR and HOME', async () => {
+    const defaultClientSm = new SessionManager(mockKeyManager, 'lap-m2-123', mockLaptopIdentity);
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_iso_123' }),
+    })) as any;
+
+    await defaultClientSm.waitForMobile('sess_iso');
+    const synced = await defaultClientSm.syncActiveSession();
+    expect(synced).toBe(true);
+    expect(fs.existsSync(path.join(tempHome, '.codelink', 'active_session.json'))).toBe(true);
+    expect(fs.existsSync(path.join(tempHome, '.codelink', 'laptop_identity.json'))).toBe(false);
+    defaultClientSm.dispose();
   });
 });

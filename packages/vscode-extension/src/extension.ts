@@ -234,7 +234,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  const terminalStatusBar = new TerminalStatusBar();
+  const terminalStatusBar = new TerminalStatusBar(undefined, () =>
+    sessionManager.syncActiveSession()
+  );
   context.subscriptions.push({ dispose: () => terminalStatusBar.dispose() });
 
   context.subscriptions.push(
