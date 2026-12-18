@@ -26,8 +26,8 @@ export function TerminalView({
   onRequestMode,
   isConnected = true,
 }: TerminalViewProps) {
-  const scrollRef = useRef<ScrollView>(null);
-  const inputRef = useRef<TextInput>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const [inputText, setInputText] = useState('');
 
   const mode = useTerminalStore((s) => s.mode);
