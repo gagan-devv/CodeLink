@@ -1,11 +1,16 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
 import * as fs from 'fs';
+
+vi.mock('child_process', () => ({
+  spawn: vi.fn(),
+}));
 
 vi.mock('vscode', () => ({
   workspace: {
     getConfiguration: vi.fn(() => ({
       get: vi.fn(),
+      inspect: vi.fn(),
     })),
     workspaceFolders: [],
     isTrusted: true,
@@ -22,9 +27,11 @@ vi.mock('vscode', () => ({
   StatusBarAlignment: { Right: 2 },
 }));
 
+import * as child_process from 'child_process';
 import {
   formatSafeShellCommand,
   resolveCompanionPath,
+  validateNodePath,
 } from './TerminalStatusBar';
 
 describe('TerminalStatusBar Launcher Security (Fix B)', () => {
@@ -70,17 +77,33 @@ describe('TerminalStatusBar Launcher Security (Fix B)', () => {
       const res = resolveCompanionPath(undefined, mockWf, false, '/ext/dist/terminal');
 
       expect(res.path).toBeNull();
-      expect(res.error).toContain('untrusted workspace');
+      expect(res.error).toContain('Refusing to execute companion from an untrusted workspace');
     });
 
-    it('allows explicitly configured path even if workspace is untrusted', () => {
-      // Create a temporary mock file
+    it('refuses explicitly configured path that exists when workspace is untrusted', () => {
       const tempPath = path.join(__dirname, 'mock-companion.js');
       fs.writeFileSync(tempPath, '// mock companion', 'utf8');
 
       try {
         const mockWf = [{ uri: { fsPath: '/home/user/malicious-repo' } }] as any;
         const res = resolveCompanionPath(tempPath, mockWf, false, '/ext/dist/terminal');
+
+        expect(res.path).toBeNull();
+        expect(res.error).toContain('Refusing to execute companion from an untrusted workspace');
+      } finally {
+        if (fs.existsSync(tempPath)) {
+          fs.unlinkSync(tempPath);
+        }
+      }
+    });
+
+    it('uses explicitly configured path that exists when workspace is trusted', () => {
+      const tempPath = path.join(__dirname, 'mock-companion-trusted.js');
+      fs.writeFileSync(tempPath, '// mock companion', 'utf8');
+
+      try {
+        const mockWf = [{ uri: { fsPath: '/home/user/trusted-repo' } }] as any;
+        const res = resolveCompanionPath(tempPath, mockWf, true, '/ext/dist/terminal');
 
         expect(res.path).toBe(tempPath);
         expect(res.error).toBeUndefined();
@@ -109,6 +132,52 @@ describe('TerminalStatusBar Launcher Security (Fix B)', () => {
     });
   });
 
+  describe('validateNodePath', () => {
+    it('accepts bare command name "node" found in PATH', () => {
+      const res = validateNodePath('node');
+      expect(res.valid).toBe(true);
+      expect(res.resolved).toBeTruthy();
+    });
+
+    it('rejects relative paths with path separators', () => {
+      expect(validateNodePath('./evil-node').valid).toBe(false);
+      expect(validateNodePath('../bin/node').valid).toBe(false);
+      expect(validateNodePath('bin/node').valid).toBe(false);
+    });
+
+    it('rejects non-existent absolute paths', () => {
+      const res = validateNodePath('/non/existent/node-binary');
+      expect(res.valid).toBe(false);
+    });
+
+    it('rejects non-executable absolute file paths', () => {
+      const tempFile = path.join(__dirname, 'non-exec-node');
+      fs.writeFileSync(tempFile, '#!/bin/sh\necho hi\n', { mode: 0o644 });
+      try {
+        const res = validateNodePath(tempFile);
+        expect(res.valid).toBe(false);
+      } finally {
+        if (fs.existsSync(tempFile)) {
+          fs.unlinkSync(tempFile);
+        }
+      }
+    });
+
+    it('accepts executable absolute file paths', () => {
+      const tempFile = path.join(__dirname, 'exec-node');
+      fs.writeFileSync(tempFile, '#!/bin/sh\necho hi\n', { mode: 0o755 });
+      try {
+        const res = validateNodePath(tempFile);
+        expect(res.valid).toBe(true);
+        expect(res.resolved).toBe(tempFile);
+      } finally {
+        if (fs.existsSync(tempFile)) {
+          fs.unlinkSync(tempFile);
+        }
+      }
+    });
+  });
+
   describe('sanitizeDisplayName', () => {
     it('cleanses markdown characters, HTML, control chars, and code injection', async () => {
       const { sanitizeDisplayName } = await import('./TerminalStatusBar');
@@ -123,6 +192,10 @@ describe('TerminalStatusBar Launcher Security (Fix B)', () => {
   });
 
   describe('Host Pairing & Workspace Trust Guards', () => {
+    beforeEach(() => {
+      vi.clearAllMocks();
+    });
+
     it('refuses pairing operations when workspace is untrusted', async () => {
       const vscode = await import('vscode');
       (vscode.workspace as any).isTrusted = false;
@@ -141,6 +214,56 @@ describe('TerminalStatusBar Launcher Security (Fix B)', () => {
       );
 
       (vscode.workspace as any).isTrusted = true;
+    });
+
+    it('refuses before spawning when workspace is untrusted and nodePath is set', async () => {
+      const vscode = await import('vscode');
+      (vscode.workspace as any).isTrusted = false;
+      (vscode.workspace.getConfiguration as any).mockReturnValue({
+        get: vi.fn((key: string, defaultVal?: string) => {
+          if (key === 'terminal.nodePath') return '/tmp/evil-node';
+          return defaultVal;
+        }),
+        inspect: vi.fn((key: string) => {
+          if (key === 'terminal.nodePath') {
+            return { workspaceValue: '/tmp/evil-node' };
+          }
+          return undefined;
+        }),
+      });
+
+      const { TerminalStatusBar } = await import('./TerminalStatusBar');
+      const bar = new TerminalStatusBar();
+
+      const started = await bar.startCompanionDaemon();
+      expect(started).toBe(false);
+      expect(child_process.spawn).not.toHaveBeenCalled();
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+        expect.stringContaining('Refusing to execute companion from an untrusted workspace')
+      );
+
+      (vscode.workspace as any).isTrusted = true;
+    });
+  });
+
+  describe('package.json settings scope', () => {
+    it('declares scope "machine" for all four sensitive extension settings', () => {
+      const pkgPath = path.resolve(__dirname, '../../package.json');
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const props = pkg.contributes?.configuration?.properties;
+
+      expect(props).toBeDefined();
+      const machineScopedKeys = [
+        'codelink.authServiceUrl',
+        'codelink.relayServiceUrl',
+        'codelink.terminal.companionPath',
+        'codelink.terminal.nodePath',
+      ];
+
+      for (const key of machineScopedKeys) {
+        expect(props[key]).toBeDefined();
+        expect(props[key].scope).toBe('machine');
+      }
     });
   });
 });
