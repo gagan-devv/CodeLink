@@ -109,7 +109,7 @@ export default function PairingScreen() {
       <View style={s.root}>
         {hasCamera && (
           <CameraView
-            style={StyleSheet.absoluteFillObject}
+            style={StyleSheet.absoluteFill}
             onBarcodeScanned={handleScan}
             barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
           />
@@ -165,7 +165,7 @@ export default function PairingScreen() {
   return (
     <View style={s.root}>
       <CameraView
-        style={StyleSheet.absoluteFillObject}
+        style={StyleSheet.absoluteFill}
         onBarcodeScanned={handleScan}
         barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
       />
@@ -198,7 +198,7 @@ const s = StyleSheet.create({
     backgroundColor: '#1e1e1e',
   },
   overlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: 'center',
     alignItems: 'center',
     paddingHorizontal: 28,

@@ -10,7 +10,7 @@ interface Props {
 }
 
 export function DiffViewer({ fileName, content, isDirty, cursorLine }: Props) {
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const selectedRange = useDiffStore((s) => s.selectedRange);
   const selectLineRange = useDiffStore((s) => s.selectLineRange);
   const clearSelection = useDiffStore((s) => s.clearSelection);
