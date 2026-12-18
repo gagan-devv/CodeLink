@@ -143,9 +143,10 @@ func TestRelay_Origin_TableDriven(t *testing.T) {
 			defer srv.Close()
 
 			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+			dialer := websocket.Dialer{}
 			if tc.includeToken {
 				token := generateTestJWT(t, privKey, "auth.codelink.io", "sess-test", auth.RoleHost)
-				wsURL += "?token=" + token
+				dialer.Subprotocols = []string{"codelink.jwt." + token}
 			}
 
 			headers := make(http.Header)
@@ -153,7 +154,6 @@ func TestRelay_Origin_TableDriven(t *testing.T) {
 				headers.Set("Origin", tc.originHeader)
 			}
 
-			dialer := websocket.Dialer{}
 			conn, resp, err := dialer.Dial(wsURL, headers)
 			if tc.expectUpgrade {
 				if err != nil {

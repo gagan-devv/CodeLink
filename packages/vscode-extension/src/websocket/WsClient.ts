@@ -34,8 +34,7 @@ export class WsClient {
       return;
     }
 
-    const wsUrl = `${this.url}?token=${encodeURIComponent(this.token)}`;
-    this.ws = new WebSocket(wsUrl, {
+    this.ws = new WebSocket(this.url, [`codelink.jwt.${this.token}`], {
       perMessageDeflate: true,
     });
 

@@ -115,7 +115,8 @@ func TestRelay_RejectedWebSocketReasons(t *testing.T) {
 
 	t.Run("invalid token logs reason=invalid token", func(t *testing.T) {
 		logBuf.Reset()
-		_, resp, err := dialer.Dial(wsURL+"?token=not-a-valid-jwt", nil)
+		badDialer := websocket.Dialer{Subprotocols: []string{"codelink.jwt.not-a-valid-jwt"}}
+		_, resp, err := badDialer.Dial(wsURL, nil)
 		if err == nil {
 			t.Fatal("expected dial error")
 		}
@@ -147,7 +148,8 @@ func TestRelay_RejectedWebSocketReasons(t *testing.T) {
 			t.Fatalf("failed to sign expired token: %v", err)
 		}
 
-		_, resp, err := dialer.Dial(wsURL+"?token="+expiredTokenStr, nil)
+		expiredDialer := websocket.Dialer{Subprotocols: []string{"codelink.jwt." + expiredTokenStr}}
+		_, resp, err := expiredDialer.Dial(wsURL, nil)
 		if err == nil {
 			t.Fatal("expected dial error")
 		}
