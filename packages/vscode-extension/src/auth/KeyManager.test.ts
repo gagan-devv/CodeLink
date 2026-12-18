@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { KeyManager } from './KeyManager';
+import { KeyManager, buildCanonicalRequestString } from './KeyManager';
 import { createVerify } from 'crypto';
 
 describe('KeyManager', () => {
@@ -42,14 +42,18 @@ describe('KeyManager', () => {
     expect(pub).toContain('BEGIN PUBLIC KEY');
   });
 
-  it('signs request body with private key', async () => {
+  it('signs request with canonical v2 string (method, path, timestamp, nonce, body hash)', async () => {
     const body = JSON.stringify({ message: 'hello world' });
-    const sig = await keyManager.signRequest(body);
+    const { signature, timestamp, nonce } = await keyManager.signRequest('POST', '/v1/sessions', body);
     const pub = await keyManager.getPublicKeyPem();
 
+    expect(Number(timestamp)).toBeGreaterThan(0);
+    expect(nonce).toMatch(/^[0-9a-f]{32}$/);
+
+    const canonical = buildCanonicalRequestString('POST', '/v1/sessions', timestamp, nonce, body);
     const verifier = createVerify('SHA256');
-    verifier.update(body);
-    const isValid = verifier.verify(pub, sig, 'base64');
+    verifier.update(canonical);
+    const isValid = verifier.verify(pub, signature, 'base64');
     expect(isValid).toBe(true);
   });
 

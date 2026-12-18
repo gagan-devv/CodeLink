@@ -47,7 +47,6 @@ export class SessionManager {
     const authUrl = this.getAuthUrl();
     const requestedAt = Date.now();
     const body = JSON.stringify({ laptopId: this.laptopId, requestedAt });
-    const sig = await this.keyManager.signRequest(body);
 
     const response = await authFetch<{
       sessionId: string;
@@ -57,12 +56,11 @@ export class SessionManager {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-Laptop-Id': this.laptopId,
-        'X-Laptop-Sig': sig,
       },
       body,
       authUrl,
       laptopId: this.laptopId,
+      keyManager: this.keyManager,
     });
 
     if (!response.ok) {
@@ -118,17 +116,14 @@ export class SessionManager {
         }
 
         try {
-          const sig = await this.keyManager.signRequest('');
           const response = await authFetch<{
             state: string;
             laptopToken: string | null;
           }>(`${authUrl}/v1/sessions/${sessionId}/status`, {
-            headers: {
-              'X-Laptop-Id': this.laptopId,
-              'X-Laptop-Sig': sig,
-            },
+            method: 'GET',
             authUrl,
             laptopId: this.laptopId,
+            keyManager: this.keyManager,
           });
 
           if (!response.ok) {
@@ -187,16 +182,12 @@ export class SessionManager {
     }
 
     const authUrl = this.getAuthUrl();
-    const sig = await this.keyManager.signRequest('');
 
     await authFetch(`${authUrl}/v1/sessions/${this._session.sessionId}`, {
       method: 'DELETE',
-      headers: {
-        'X-Laptop-Id': this.laptopId,
-        'X-Laptop-Sig': sig,
-      },
       authUrl,
       laptopId: this.laptopId,
+      keyManager: this.keyManager,
     });
 
     this._session = null;

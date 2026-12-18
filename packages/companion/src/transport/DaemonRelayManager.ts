@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { createSign } from 'crypto';
+import { createHash, createSign, randomBytes } from 'crypto';
 import { RelayClient } from './RelayClient';
 import { CompanionConfig } from '../service/CompanionConfig';
 import { SessionTable } from '../session/SessionTable';
@@ -92,6 +92,40 @@ export function clearPersistedSession(): void {
   }
 }
 
+export function buildCanonicalRequestString(
+  method: string,
+  requestPath: string,
+  timestampMs: string,
+  nonce: string,
+  body: string
+): string {
+  const bodyHashHex = createHash('sha256').update(body, 'utf8').digest('hex');
+  return `${method.toUpperCase()}\n${requestPath}\n${timestampMs}\n${nonce}\n${bodyHashHex}`;
+}
+
+export function buildSignedRequestHeaders(
+  method: string,
+  requestPath: string,
+  body: string,
+  laptopId: string,
+  privateKeyPem: string
+): Record<string, string> {
+  const timestamp = Date.now().toString();
+  const nonce = randomBytes(16).toString('hex');
+  const canonical = buildCanonicalRequestString(method, requestPath, timestamp, nonce, body);
+  const signer = createSign('SHA256');
+  signer.update(canonical);
+  const sig = signer.sign(privateKeyPem, 'base64');
+
+  return {
+    'Content-Type': 'application/json',
+    'X-Laptop-Id': laptopId,
+    'X-Laptop-Sig': sig,
+    'X-Laptop-Ts': timestamp,
+    'X-Laptop-Nonce': nonce,
+  };
+}
+
 export async function requestCompanionToken(
   authUrl: string,
   sessionId: string,
@@ -99,20 +133,13 @@ export async function requestCompanionToken(
   privateKeyPem: string
 ): Promise<CompanionTokenResponse> {
   const body = '{}';
-  const signer = createSign('SHA256');
-  signer.update(body);
-  const sig = signer.sign(privateKeyPem, 'base64');
-
   const cleanAuthUrl = authUrl.replace(/\/+$/, '');
   const url = `${cleanAuthUrl}/v1/sessions/${encodeURIComponent(sessionId)}/companion-token`;
+  const requestPath = new URL(url).pathname;
 
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Laptop-Id': laptopId,
-      'X-Laptop-Sig': sig,
-    },
+    headers: buildSignedRequestHeaders('POST', requestPath, body, laptopId, privateKeyPem),
     body,
   });
 

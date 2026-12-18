@@ -156,7 +156,7 @@ func TestCORS_TableDriven(t *testing.T) {
 					t.Errorf("expected Allow-Methods, got '%s'", methods)
 				}
 				headers := w.Header().Get("Access-Control-Allow-Headers")
-				if headers != "Content-Type, X-Laptop-Id, X-Laptop-Sig" {
+				if headers != "Content-Type, X-Laptop-Id, X-Laptop-Sig, X-Laptop-Ts, X-Laptop-Nonce" {
 					t.Errorf("expected Allow-Headers, got '%s'", headers)
 				}
 				maxAge := w.Header().Get("Access-Control-Max-Age")

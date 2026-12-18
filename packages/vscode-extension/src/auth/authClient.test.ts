@@ -118,4 +118,34 @@ describe('authFetch', () => {
     expect(loggedLines[0]).toContain('error=connect ECONNREFUSED');
     expect(loggedLines[0].split('\n')).toHaveLength(1);
   });
+
+  it('signs method and pathname without query string and sets all four laptop auth headers when keyManager is provided', async () => {
+    const signRequest = vi.fn(async () => ({
+      signature: 'signed-b64',
+      timestamp: '1700000000123',
+      nonce: '0123456789abcdef0123456789abcdef',
+    }));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ ok: true }),
+    }));
+    global.fetch = fetchMock as any;
+
+    await authFetch('http://localhost:8081/v1/sessions/sess_xyz?ignored=1', {
+      method: 'DELETE',
+      authUrl: 'http://localhost:8081',
+      laptopId: 'lap-123',
+      keyManager: { signRequest } as any,
+    });
+
+    expect(signRequest).toHaveBeenCalledWith('DELETE', '/v1/sessions/sess_xyz', '');
+    const sentHeaders = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(sentHeaders['X-Laptop-Id']).toBe('lap-123');
+    expect(sentHeaders['X-Laptop-Sig']).toBe('signed-b64');
+    expect(sentHeaders['X-Laptop-Ts']).toBe('1700000000123');
+    expect(sentHeaders['X-Laptop-Nonce']).toBe('0123456789abcdef0123456789abcdef');
+  });
 });
