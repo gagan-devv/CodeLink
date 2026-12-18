@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -11,9 +12,16 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const (
+	DefaultMaxConnections = 2000
+	MaxClientsPerSession  = 4
+)
+
 var (
 	ErrHostAlreadyConnected      = errors.New("session already has a host connection")
 	ErrCompanionAlreadyConnected = errors.New("session already has a companion connection")
+	ErrTooManyClients            = errors.New("session client limit reached")
+	ErrMaxConnectionsReached     = errors.New("max concurrent connections reached")
 )
 
 type internalSession struct {
@@ -25,25 +33,43 @@ type internalSession struct {
 }
 
 type Manager struct {
-	mu       sync.RWMutex
-	sessions map[string]*internalSession
+	mu         sync.RWMutex
+	sessions   map[string]*internalSession
+	maxConns   int
+	totalConns int
 }
 
 func NewManager() *Manager {
-	return &Manager{sessions: make(map[string]*internalSession)}
+	return NewManagerWithMaxConns(DefaultMaxConnections)
+}
+
+func NewManagerWithMaxConns(maxConns int) *Manager {
+	if maxConns <= 0 {
+		maxConns = DefaultMaxConnections
+	}
+	return &Manager{
+		sessions: make(map[string]*internalSession),
+		maxConns: maxConns,
+	}
 }
 
 func (m *Manager) Register(conn *Connection) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.maxConns > 0 && m.totalConns >= m.maxConns {
+		return ErrMaxConnectionsReached
+	}
+
 	sess, ok := m.sessions[conn.SessionID]
+	created := false
 	if !ok {
 		sess = &internalSession{
 			ID:      conn.SessionID,
 			Clients: make(map[string]*Connection),
 		}
 		m.sessions[conn.SessionID] = sess
+		created = true
 	}
 
 	sess.mu.Lock()
@@ -52,17 +78,35 @@ func (m *Manager) Register(conn *Connection) error {
 	switch conn.Role {
 	case RoleHost:
 		if sess.Host != nil {
+			if created {
+				delete(m.sessions, conn.SessionID)
+			}
 			return ErrHostAlreadyConnected
 		}
 		sess.Host = conn
 	case RoleCompanion:
 		if sess.Companion != nil {
+			if created {
+				delete(m.sessions, conn.SessionID)
+			}
 			return ErrCompanionAlreadyConnected
 		}
 		sess.Companion = conn
 	case RoleClient:
+		if len(sess.Clients) >= MaxClientsPerSession {
+			if created {
+				delete(m.sessions, conn.SessionID)
+			}
+			return ErrTooManyClients
+		}
 		sess.Clients[conn.ID] = conn
+	default:
+		if created {
+			delete(m.sessions, conn.SessionID)
+		}
+		return fmt.Errorf("unknown connection role: %q", conn.Role)
 	}
+	m.totalConns++
 	return nil
 }
 
@@ -78,17 +122,27 @@ func (m *Manager) Unregister(conn *Connection) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
+	removed := false
 	switch conn.Role {
 	case RoleHost:
 		if sess.Host != nil && sess.Host.ID == conn.ID {
 			sess.Host = nil
+			removed = true
 		}
 	case RoleCompanion:
 		if sess.Companion != nil && sess.Companion.ID == conn.ID {
 			sess.Companion = nil
+			removed = true
 		}
 	case RoleClient:
-		delete(sess.Clients, conn.ID)
+		if _, exists := sess.Clients[conn.ID]; exists {
+			delete(sess.Clients, conn.ID)
+			removed = true
+		}
+	}
+
+	if removed && m.totalConns > 0 {
+		m.totalConns--
 	}
 
 	if sess.Host == nil && sess.Companion == nil && len(sess.Clients) == 0 {
@@ -187,22 +241,34 @@ func (m *Manager) broadcastAndClose(sessionID string, msg []byte) {
 	}
 
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
-
+	removed := 0
 	if sess.Host != nil {
 		safeSend(sess.Host.SendCh, msg)
 		sess.Host.CloseSend()
 		sess.Host = nil
+		removed++
 	}
 	if sess.Companion != nil {
 		safeSend(sess.Companion.SendCh, msg)
 		sess.Companion.CloseSend()
 		sess.Companion = nil
+		removed++
 	}
 	for id, c := range sess.Clients {
 		safeSend(c.SendCh, msg)
 		c.CloseSend()
 		delete(sess.Clients, id)
+		removed++
+	}
+	sess.mu.Unlock()
+
+	if removed > 0 {
+		m.mu.Lock()
+		m.totalConns -= removed
+		if m.totalConns < 0 {
+			m.totalConns = 0
+		}
+		m.mu.Unlock()
 	}
 }
 

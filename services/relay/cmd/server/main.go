@@ -43,7 +43,7 @@ func main() {
 	}
 	log.Println("relay: redis connected")
 
-	manager := session.NewManager()
+	manager := session.NewManagerWithMaxConns(cfg.MaxConnections)
 	go manager.WatchRevocations(ctx, rdb)
 
 	wsHandler := relay.NewHandler(manager, validator, cfg.AllowedOrigins)
