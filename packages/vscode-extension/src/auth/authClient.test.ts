@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createVerify, generateKeyPairSync } from 'crypto';
 import { authFetch } from './authClient';
+import { KeyManager, buildCanonicalRequestString } from './KeyManager';
 import * as logger from '../logger';
 
 vi.mock('vscode', () => ({
@@ -147,5 +149,145 @@ describe('authFetch', () => {
     expect(sentHeaders['X-Laptop-Sig']).toBe('signed-b64');
     expect(sentHeaders['X-Laptop-Ts']).toBe('1700000000123');
     expect(sentHeaders['X-Laptop-Nonce']).toBe('0123456789abcdef0123456789abcdef');
+  });
+
+  it('decodes and signs Uint8Array and Buffer UTF-8 JSON bodies accurately when keyManager is provided', async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const secrets = new Map<string, string>([
+      ['codelink.rsa.privateKey', privateKey],
+      ['codelink.rsa.publicKey', publicKey],
+    ]);
+    const keyManager = new KeyManager({
+      get: async (k: string) => secrets.get(k),
+      store: async (k: string, v: string) => {
+        secrets.set(k, v);
+      },
+      delete: async (k: string) => {
+        secrets.delete(k);
+      },
+      onDidChange: vi.fn(),
+    } as any);
+    const signSpy = vi.spyOn(keyManager, 'signRequest');
+
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+      ok: true,
+      status: 201,
+      statusText: 'Created',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ sessionId: 'sess_1' }),
+    }));
+    global.fetch = fetchMock as any;
+
+    const jsonText = JSON.stringify({ laptopId: 'lap-utf8', note: 'hello-€' });
+    const uint8Body = new TextEncoder().encode(jsonText);
+    await authFetch('http://localhost:8081/v1/sessions', {
+      method: 'POST',
+      laptopId: 'lap-utf8',
+      keyManager,
+      body: uint8Body,
+    });
+
+    expect(signSpy).toHaveBeenLastCalledWith('POST', '/v1/sessions', jsonText);
+    const firstCallInit = fetchMock.mock.calls[0]?.[1];
+    expect(firstCallInit?.body).toBe(uint8Body);
+    const firstHeaders = (firstCallInit?.headers ?? {}) as Record<string, string>;
+    const firstCanonical = buildCanonicalRequestString(
+      'POST',
+      '/v1/sessions',
+      firstHeaders['X-Laptop-Ts'],
+      firstHeaders['X-Laptop-Nonce'],
+      jsonText
+    );
+    const verifier1 = createVerify('SHA256');
+    verifier1.update(firstCanonical);
+    expect(verifier1.verify(publicKey, firstHeaders['X-Laptop-Sig'], 'base64')).toBe(true);
+
+    const bufferBody = Buffer.from(jsonText, 'utf8');
+    await authFetch('http://localhost:8081/v1/sessions', {
+      method: 'POST',
+      laptopId: 'lap-utf8',
+      keyManager,
+      body: bufferBody,
+    });
+
+    expect(signSpy).toHaveBeenLastCalledWith('POST', '/v1/sessions', jsonText);
+    const secondCallInit = fetchMock.mock.calls[1]?.[1];
+    expect(secondCallInit?.body).toBe(bufferBody);
+    const secondHeaders = (secondCallInit?.headers ?? {}) as Record<string, string>;
+    const secondCanonical = buildCanonicalRequestString(
+      'POST',
+      '/v1/sessions',
+      secondHeaders['X-Laptop-Ts'],
+      secondHeaders['X-Laptop-Nonce'],
+      jsonText
+    );
+    const verifier2 = createVerify('SHA256');
+    verifier2.update(secondCanonical);
+    expect(verifier2.verify(publicKey, secondHeaders['X-Laptop-Sig'], 'base64')).toBe(true);
+  });
+
+  it('signs null body as empty string when keyManager is provided', async () => {
+    const signRequest = vi.fn(async () => ({
+      signature: 'signed-b64',
+      timestamp: '1700000000123',
+      nonce: '0123456789abcdef0123456789abcdef',
+    }));
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => '{}',
+    })) as any;
+
+    await authFetch('http://localhost:8081/v1/sessions/sess_1/status', {
+      method: 'GET',
+      laptopId: 'lap-123',
+      keyManager: { signRequest } as any,
+      body: null,
+    });
+
+    expect(signRequest).toHaveBeenCalledWith('GET', '/v1/sessions/sess_1/status', '');
+  });
+
+  it('rejects unsupported non-string BodyInit and invalid UTF-8 Uint8Array instead of silently signing empty body', async () => {
+    const signRequest = vi.fn(async () => ({
+      signature: 'should-not-sign',
+      timestamp: '1700000000123',
+      nonce: '0123456789abcdef0123456789abcdef',
+    }));
+    const fetchMock = vi.fn();
+    global.fetch = fetchMock as any;
+
+    const formData = new FormData();
+    formData.append('a', '1');
+    const urlParams = new URLSearchParams({ a: '1' });
+    const stream = new ReadableStream();
+    const arrayBuffer = new TextEncoder().encode('{}').buffer;
+    const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0xfd]);
+
+    for (const unsupportedBody of [
+      formData,
+      urlParams,
+      stream,
+      arrayBuffer,
+      invalidUtf8,
+    ] as RequestInit['body'][]) {
+      await expect(
+        authFetch('http://localhost:8081/v1/sessions', {
+          method: 'POST',
+          laptopId: 'lap-123',
+          keyManager: { signRequest } as any,
+          body: unsupportedBody,
+        })
+      ).rejects.toThrow();
+    }
+
+    expect(signRequest).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
