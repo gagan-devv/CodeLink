@@ -242,7 +242,7 @@ export default function Index() {
           <Text style={s.getStartedText}>Get Started</Text>
           <Text style={s.getStartedArrow}>➔</Text>
         </TouchableOpacity>
-        <Text style={s.footerVersion}>VERSION 2.4.0 • OBSIDIAN PROTOCOL</Text>
+        <Text style={s.footerVersion}>VERSION 0.1.0 • OBSIDIAN PROTOCOL</Text>
       </View>
     </View>
   );
