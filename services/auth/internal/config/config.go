@@ -16,6 +16,7 @@ type Config struct {
 	JWTIssuer        string
 	RelayWSS         string
 	AllowedOrigins   []string
+	TrustedProxies   []string
 }
 
 func Load() (*Config, error) {
@@ -33,6 +34,7 @@ func Load() (*Config, error) {
 		JWTIssuer:        getEnv("AUTH_JWT_ISSUER", "auth.codelink.io"),
 		RelayWSS:         getEnv("RELAY_WSS_URL", "ws://localhost:8082/ws"),
 		AllowedOrigins:   allowedOrigins,
+		TrustedProxies:   parseCommaList(os.Getenv("TRUSTED_PROXIES")),
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -97,4 +99,18 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	var out []string
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

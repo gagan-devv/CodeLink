@@ -17,5 +17,7 @@ RUN apk --no-cache add ca-certificates tzdata
 WORKDIR /app
 COPY --from=builder /app/auth-service .
 
+ENV GIN_MODE=release
+
 EXPOSE 8081
 CMD [ "./auth-service" ]

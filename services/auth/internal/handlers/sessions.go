@@ -7,53 +7,16 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/gagan-devv/codelink/services/auth/internal/config"
 	authcrypto "github.com/gagan-devv/codelink/services/auth/internal/crypto"
 	"github.com/gagan-devv/codelink/services/auth/internal/domain"
+	"github.com/gagan-devv/codelink/services/auth/internal/middleware"
 	"github.com/gagan-devv/codelink/services/auth/internal/repository"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
-
-type companionRateLimiter struct {
-	mu     sync.Mutex
-	counts map[string][]time.Time
-	limit  int
-	window time.Duration
-}
-
-func newCompanionRateLimiter(limit int, window time.Duration) *companionRateLimiter {
-	return &companionRateLimiter{
-		counts: make(map[string][]time.Time),
-		limit:  limit,
-		window: window,
-	}
-}
-
-func (l *companionRateLimiter) allow(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	now := time.Now()
-	cutoff := now.Add(-l.window)
-
-	timestamps := l.counts[key]
-	valid := timestamps[:0]
-	for _, t := range timestamps {
-		if t.After(cutoff) {
-			valid = append(valid, t)
-		}
-	}
-	if len(valid) >= l.limit {
-		l.counts[key] = valid
-		return false
-	}
-	l.counts[key] = append(valid, now)
-	return true
-}
 
 type SessionStore interface {
 	GetRedisSession(ctx context.Context, sessionID string) (*repository.RedisSession, error)
@@ -66,7 +29,7 @@ type SessionHandler struct {
 	sessionRepo SessionStore
 	signer      *authcrypto.JWTSigner
 	cfg         *config.Config
-	rateLimiter *companionRateLimiter
+	rateLimiter *middleware.RateLimiter
 }
 
 func NewSessionHandler(
@@ -78,7 +41,7 @@ func NewSessionHandler(
 		sessionRepo: sessionRepo,
 		signer:      signer,
 		cfg:         cfg,
-		rateLimiter: newCompanionRateLimiter(10, time.Minute),
+		rateLimiter: middleware.NewRateLimiter(10, time.Minute, 10000, nil),
 	}
 }
 
@@ -286,7 +249,7 @@ func (h *SessionHandler) CompanionToken(c *gin.Context) {
 	sessionID := c.Param("id")
 	laptopID := c.GetString("laptopID")
 
-	if h.rateLimiter != nil && !h.rateLimiter.allow(sessionID) {
+	if h.rateLimiter != nil && !h.rateLimiter.Allow(sessionID) {
 		reason := "rate limit exceeded"
 		log.Printf("companion token failed: status=429 sessionID=%s laptopId=%s reason=%s\n", sessionID, laptopID, reason)
 		c.JSON(http.StatusTooManyRequests, gin.H{

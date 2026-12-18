@@ -150,6 +150,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.manager.Register(conn); err != nil {
 		log.Printf("relay: register [%s]: %v", conn.ID, err)
+		_ = wsConn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, err.Error()),
+			time.Now().Add(writeWait),
+		)
+		_ = wsConn.Close()
 		return
 	}
 

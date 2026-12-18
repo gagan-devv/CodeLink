@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
+
+const DefaultMaxConnections = 2000
 
 type Config struct {
 	Port             string
@@ -13,6 +16,7 @@ type Config struct {
 	AuthPublicKeyPEM string
 	JWTIssuer        string
 	AllowedOrigins   []string
+	MaxConnections   int
 }
 
 func Load() (*Config, error) {
@@ -21,12 +25,22 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 
+	maxConns := DefaultMaxConnections
+	if rawMax := strings.TrimSpace(os.Getenv("RELAY_MAX_CONNECTIONS")); rawMax != "" {
+		parsed, err := strconv.Atoi(rawMax)
+		if err != nil || parsed <= 0 {
+			return nil, fmt.Errorf("config: invalid RELAY_MAX_CONNECTIONS %q: must be a positive integer", rawMax)
+		}
+		maxConns = parsed
+	}
+
 	cfg := &Config{
 		Port:             getEnv("RELAY_PORT", "8082"),
 		RedisURL:         os.Getenv("REDIS_URL"),
 		AuthPublicKeyPEM: os.Getenv("AUTH_PUBLIC_KEY_PEM"),
 		JWTIssuer:        getEnv("AUTH_JWT_ISSUER", "auth.codelink.io"),
 		AllowedOrigins:   allowedOrigins,
+		MaxConnections:   maxConns,
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, err

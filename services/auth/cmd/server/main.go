@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"log"
 	"net/http"
+	"os"
+	"time"
 
 	"github.com/gagan-devv/codelink/services/auth/internal/config"
 	authcrypto "github.com/gagan-devv/codelink/services/auth/internal/crypto"
@@ -68,12 +70,28 @@ func main() {
 	laptopRepo := repository.NewLaptopRepository(pgPool)
 	sessionRepo := repository.NewSessionRepository(pgPool, redisClient)
 
+	// Trusted proxies & rate limiters
+	trustedCIDRs := cfg.TrustedProxies
+	if len(trustedCIDRs) == 0 {
+		trustedCIDRs = middleware.DefaultTrustedProxyCIDRs
+	}
+	trustedProxies := middleware.ParseTrustedProxies(trustedCIDRs)
+
 	// Handlers
 	laptopHandler := handlers.NewLaptopHandler(laptopRepo)
+	laptopHandler.SetTrustedProxies(trustedProxies)
 	sessionHandler := handlers.NewSessionHandler(sessionRepo, signer, cfg)
 
+	registerLimiter := middleware.NewRateLimiter(10, time.Minute, 10000, trustedProxies)
+	joinLimiter := middleware.NewRateLimiter(30, time.Minute, 10000, trustedProxies)
+	authedLimiter := middleware.NewRateLimiter(60, time.Minute, 10000, trustedProxies)
+
 	// Router
+	configureGinMode()
 	r := gin.New()
+	if err := r.SetTrustedProxies(trustedCIDRs); err != nil {
+		log.Fatalf("trusted proxies: %v", err)
+	}
 	r.Use(gin.Recovery())
 	r.Use(middleware.RequestLogger())
 	r.Use(middleware.CORS(cfg.AllowedOrigins))
@@ -81,13 +99,18 @@ func main() {
 
 	v1 := r.Group("/v1")
 
-	v1.POST("/laptops/register", laptopHandler.Register)
+	v1.POST("/laptops/register", registerLimiter.Middleware(), laptopHandler.Register)
 
 	sessions := v1.Group("/sessions")
 	{
-		sessions.POST("/:id/join", sessionHandler.Join)
+		sessions.POST("/:id/join", joinLimiter.Middleware(), sessionHandler.Join)
 
-		authed := sessions.Group("", middleware.LaptopAuth(laptopRepo, middleware.NewRedisNonceStore(redisClient)))
+		authed := sessions.Group("",
+			middleware.LaptopAuth(laptopRepo, middleware.NewRedisNonceStore(redisClient)),
+			authedLimiter.MiddlewareByKey(func(c *gin.Context) string {
+				return c.GetString("laptopID")
+			}),
+		)
 		authed.POST("", sessionHandler.Create)
 		authed.GET("/:id/status", sessionHandler.Status)
 		authed.POST("/:id/companion-token", sessionHandler.CompanionToken)
@@ -100,4 +123,13 @@ func main() {
 	if err := http.ListenAndServe(addr, r); err != nil {
 		log.Fatalf("server: %v", err)
 	}
+}
+
+func configureGinMode() string {
+	mode := os.Getenv("GIN_MODE")
+	if mode == "" {
+		mode = gin.ReleaseMode
+	}
+	gin.SetMode(mode)
+	return mode
 }
