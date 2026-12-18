@@ -11,7 +11,11 @@ const { mockLogLine, MockWebSocket } = vi.hoisted(() => {
     close = vi.fn((code?: number, reason?: string) => {
       this.emit('close', code || 1000, Buffer.from(reason || ''));
     });
-    constructor(public url: string, public options?: any) {
+    constructor(
+      public url: string,
+      public protocols?: any,
+      public options?: any
+    ) {
       super();
     }
   }
@@ -52,7 +56,10 @@ describe('WsClient', () => {
 
     const wsInstance = (client as any).ws as InstanceType<typeof MockWebSocket>;
     expect(wsInstance).toBeDefined();
-    expect(wsInstance.url).toBe('ws://localhost:8082?token=secret-token-xyz');
+    expect(wsInstance.url).toBe('ws://localhost:8082');
+    expect(wsInstance.url).not.toContain('token=');
+    expect(wsInstance.url).not.toContain('secret-token-xyz');
+    expect(wsInstance.protocols).toEqual(['codelink.jwt.secret-token-xyz']);
 
     // Simulate open event
     wsInstance.emit('open');

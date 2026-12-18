@@ -45,3 +45,9 @@ After end-to-end verification on the `staging` deployment:
 1. Open a PR from `staging` into `main`.
 2. Ensure release notes and tags are assigned.
 3. Merge into `main` for official release tagging.
+
+---
+
+## Relay Environment Flags
+
+- `RELAY_ALLOW_QUERY_TOKEN`: Set to `"true"` to temporarily accept the deprecated `?token=` WebSocket query parameter (logs a deprecation warning on each use). Default is off. **This flag exists for one release only** to support rolling upgrades and will be removed in the next release.

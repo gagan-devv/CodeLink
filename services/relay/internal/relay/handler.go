@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -86,8 +87,32 @@ func MatchOrigin(candidate, allowed string) bool {
 	return true
 }
 
+func extractToken(r *http.Request) (string, string) {
+	for _, proto := range websocket.Subprotocols(r) {
+		parts := strings.SplitN(proto, ".", 3)
+		if len(parts) == 3 && parts[0] == "codelink" && parts[1] == "jwt" && parts[2] != "" {
+			return parts[2], proto
+		}
+	}
+
+	if authHeader := r.Header.Get("Authorization"); len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		if tok := strings.TrimSpace(authHeader[7:]); tok != "" {
+			return tok, ""
+		}
+	}
+
+	if os.Getenv("RELAY_ALLOW_QUERY_TOKEN") == "true" {
+		if tok := r.URL.Query().Get("token"); tok != "" {
+			log.Println("relay: warning: ?token= query parameter is deprecated; use Sec-WebSocket-Protocol or Authorization header")
+			return tok, ""
+		}
+	}
+
+	return "", ""
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	tokenStr := r.URL.Query().Get("token")
+	tokenStr, selectedSubprotocol := extractToken(r)
 	if tokenStr == "" {
 		log.Println("relay: rejected websocket connection: reason=missing token")
 		http.Error(w, "missing token", http.StatusUnauthorized)
@@ -104,7 +129,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wsConn, err := h.upgrader.Upgrade(w, r, nil)
+	upgrader := h.upgrader
+	if selectedSubprotocol != "" {
+		upgrader.Subprotocols = []string{selectedSubprotocol}
+	}
+
+	wsConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Println("relay: rejected websocket connection: reason=upgrade failed")
 		return
