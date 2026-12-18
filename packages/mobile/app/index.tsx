@@ -12,6 +12,9 @@ import { getStoredSession } from '../src/api/authClient';
 import { wsManager } from '../src/ws/WsManager';
 import { handleMessage } from '../src/ws/MessageDispatcher';
 import { useSessionStore } from '../src/store/useSessionStore';
+import appConfig from '../app.json';
+
+const APP_VERSION = appConfig.expo.version;
 
 export default function Index() {
   const router = useRouter();
@@ -242,7 +245,7 @@ export default function Index() {
           <Text style={s.getStartedText}>Get Started</Text>
           <Text style={s.getStartedArrow}>➔</Text>
         </TouchableOpacity>
-        <Text style={s.footerVersion}>VERSION 0.1.0 • OBSIDIAN PROTOCOL</Text>
+        <Text style={s.footerVersion}>{`VERSION ${APP_VERSION} • OBSIDIAN PROTOCOL`}</Text>
       </View>
     </View>
   );

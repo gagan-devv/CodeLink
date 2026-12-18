@@ -101,19 +101,21 @@ export default function PairingScreen() {
     );
   }
 
+  const cameraScanner = (
+    <CameraView
+      style={StyleSheet.absoluteFill}
+      onBarcodeScanned={handleScan}
+      barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+    />
+  );
+
   // ── Web UI ───────────────────────────────────────────────────────────────
   if (isWeb) {
     const hasCamera = Boolean(permission?.granted);
 
     return (
       <View style={s.root}>
-        {hasCamera && (
-          <CameraView
-            style={StyleSheet.absoluteFill}
-            onBarcodeScanned={handleScan}
-            barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-          />
-        )}
+        {hasCamera && cameraScanner}
 
         <View style={[s.overlay, s.webOverlay]}>
           <Text style={s.title}>Pair Mobile Device</Text>
@@ -164,11 +166,7 @@ export default function PairingScreen() {
   // ── Main scanner UI (Native) ─────────────────────────────────────────────
   return (
     <View style={s.root}>
-      <CameraView
-        style={StyleSheet.absoluteFill}
-        onBarcodeScanned={handleScan}
-        barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-      />
+      {cameraScanner}
 
       {/* Overlay */}
       <View style={s.overlay}>
