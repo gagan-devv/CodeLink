@@ -586,7 +586,7 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
     assertNoPrivateKeyMaterialUnderHome(tempHome, [keyBodySnippet]);
   });
 
-  it('(b.2) ignores legacy laptop_identity.json on disk during autoAttachIfAvailable(), leaves it intact, and connects only after IPC attach-session', async () => {
+  it('(b.2) daemon ignores legacy laptop_identity.json during autoAttachIfAvailable(), then SessionManager.syncActiveSession() overwrites/unlinks it and daemon connects over 0600 IPC', async () => {
     const secretStorage = createInMemorySecretStorage();
     const keyManager = new KeyManager(secretStorage.mock);
     const { privateKeyPem, publicKeyPem } = await keyManager.getOrCreateKeyPair();
@@ -607,11 +607,14 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
     );
 
     const legacyIdentityPath = getLaptopIdentityFilePath();
+    const legacyHardlinkPath = path.join(tempRoot, 'legacy-b2-hardlink.json');
     const legacyPayload = JSON.stringify({
       laptopId: registeredLaptopId,
       privateKeyPem,
     });
     fs.writeFileSync(legacyIdentityPath, legacyPayload, { mode: 0o600, encoding: 'utf8' });
+    fs.linkSync(legacyIdentityPath, legacyHardlinkPath);
+    const legacyByteLen = Buffer.byteLength(legacyPayload, 'utf8');
 
     const socketPath = path.join(tempRuntimeDir, 'codelink-terminal.sock');
     socketServer = new SocketServer(
@@ -625,10 +628,12 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
       daemonRelayManager
     );
     await socketServer.start();
+    expect(fs.statSync(socketPath).mode & 0o777).toBe(0o600);
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
 
+    // Phase 1: Daemon ignores legacy laptop_identity.json, warns, leaves it intact, and starts zero timers/requests
     const attached = await daemonRelayManager.autoAttachIfAvailable();
     expect(attached).toBe(false);
     expect(daemonRelayManager.isConnected()).toBe(false);
@@ -636,8 +641,8 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('Deprecated plaintext ~/.codelink/laptop_identity.json detected')
     );
+    expect(vi.getTimerCount()).toBe(0);
 
-    // Legacy file is ignored, not deleted
     expect(fs.existsSync(legacyIdentityPath)).toBe(true);
     expect(fs.readFileSync(legacyIdentityPath, 'utf8')).toBe(legacyPayload);
 
@@ -649,10 +654,11 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
     vi.useRealTimers();
 
     const client = new TerminalCompanionClient();
+    expect(client.path).toBe(socketPath);
     const statusResp = await client.sendCommand({ command: 'status' });
     expect(statusResp.ok).toBe(true);
 
-    // Drive subsequent attach via SessionManager.syncActiveSession() without restarting daemon
+    // Phase 2: SessionManager.syncActiveSession() with SecretStorage keypair zero-overwrites/unlinks legacy file and daemon attaches over 0600 IPC
     const memento = createInMemoryMemento();
     const laptopIdentity = new LaptopIdentity(keyManager, memento);
     sessionManager = new SessionManager(keyManager, registeredLaptopId, laptopIdentity, client);
@@ -661,9 +667,121 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
     const resynced = await sessionManager.syncActiveSession();
     expect(resynced).toBe(true);
 
+    expect(fs.existsSync(legacyIdentityPath)).toBe(false);
+    expect(fs.readFileSync(legacyHardlinkPath)).toEqual(Buffer.alloc(legacyByteLen, 0));
+
+    const keyBodySnippet = privateKeyPem.split('\n')[1];
+    assertNoPrivateKeyMaterialUnderHome(tempHome, [ISSUED_LAPTOP_TOKEN, keyBodySnippet]);
+
     await vi.waitFor(() => {
       expect(daemonRelayManager.isConnected()).toBe(true);
       expect(verifiedCompanionTokenCount).toBe(1);
     });
+    expect(fs.statSync(socketPath).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(getActiveSessionFilePath()).mode & 0o777).toBe(0o600);
+  });
+
+  it('(c) enforces end-to-end safety boundaries for legacy laptop_identity.json cleanup under temporary HOME', async () => {
+    const socketPath = path.join(tempRuntimeDir, 'codelink-terminal.sock');
+    socketServer = new SocketServer(
+      socketPath,
+      config,
+      sessionTable,
+      pairingManager,
+      deviceStore,
+      undefined,
+      undefined,
+      daemonRelayManager
+    );
+    await socketServer.start();
+    expect(fs.statSync(socketPath).mode & 0o777).toBe(0o600);
+
+    const secretStorage = createInMemorySecretStorage();
+    const keyManager = new KeyManager(secretStorage.mock);
+    const memento = createInMemoryMemento();
+    const laptopIdentity = new LaptopIdentity(keyManager, memento);
+    const client = new TerminalCompanionClient();
+    sessionManager = new SessionManager(keyManager, registeredLaptopId, laptopIdentity, client);
+
+    const codelinkDir = getCodeLinkDir();
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      getActiveSessionFilePath(),
+      JSON.stringify({
+        sessionId: 'sess-m2-safety-boundaries',
+        relayWssUrl: `ws://127.0.0.1:${relayPort}/ws`,
+        authUrl: `http://127.0.0.1:${authPort}`,
+        laptopId: registeredLaptopId,
+        updatedAt: Date.now(),
+      }),
+      { mode: 0o600, encoding: 'utf8' }
+    );
+
+    const legacyIdentityPath = getLaptopIdentityFilePath();
+    const regularHardlinkPath = path.join(tempRoot, 'legacy-c-hardlink.json');
+    const legacyPayload = JSON.stringify({
+      laptopId: 'legacy-laptop-id',
+      privateKeyPem: 'legacy-plaintext-private-key-material',
+    });
+    fs.writeFileSync(legacyIdentityPath, legacyPayload, { mode: 0o600, encoding: 'utf8' });
+    fs.linkSync(legacyIdentityPath, regularHardlinkPath);
+    const legacyByteLen = Buffer.byteLength(legacyPayload, 'utf8');
+
+    // 1. Empty SecretStorage: cleanupLegacyIdentity() does NOT wipe file and does NOT generate keys
+    expect(secretStorage.storeMap.size).toBe(0);
+    expect(await sessionManager.cleanupLegacyIdentity()).toBe(false);
+    expect(secretStorage.storeMap.size).toBe(0);
+    expect(fs.existsSync(legacyIdentityPath)).toBe(true);
+    expect(fs.readFileSync(legacyIdentityPath, 'utf8')).toBe(legacyPayload);
+
+    // Daemon autoAttachIfAvailable() also leaves regular laptop_identity.json intact
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await daemonRelayManager.autoAttachIfAvailable()).toBe(false);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Deprecated plaintext ~/.codelink/laptop_identity.json detected')
+    );
+    expect(fs.existsSync(legacyIdentityPath)).toBe(true);
+    expect(fs.readFileSync(legacyIdentityPath, 'utf8')).toBe(legacyPayload);
+
+    // 2. Once KeyManager holds the canonical keypair, cleanupLegacyIdentity() zero-overwrites and removes regular laptop_identity.json
+    const { privateKeyPem, publicKeyPem } = await keyManager.getOrCreateKeyPair();
+    registeredPublicKeyPem = publicKeyPem;
+    expect(await keyManager.hasKeyPair()).toBe(true);
+
+    expect(await sessionManager.cleanupLegacyIdentity()).toBe(true);
+    expect(fs.existsSync(legacyIdentityPath)).toBe(false);
+    expect(fs.readFileSync(regularHardlinkPath)).toEqual(Buffer.alloc(legacyByteLen, 0));
+
+    // 3. Symlink laptop_identity.json pointing to a separate target file inside tempRoot is left untouched without breaking syncActiveSession() or daemon attachment
+    const symlinkTargetPath = path.join(tempRoot, 'symlink-target.json');
+    const targetContent = JSON.stringify({ sentinel: 'must-remain-untouched' });
+    fs.writeFileSync(symlinkTargetPath, targetContent, { mode: 0o600, encoding: 'utf8' });
+    fs.symlinkSync(symlinkTargetPath, legacyIdentityPath);
+
+    expect(await sessionManager.cleanupLegacyIdentity()).toBe(false);
+    expect(fs.lstatSync(legacyIdentityPath).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(symlinkTargetPath, 'utf8')).toBe(targetContent);
+
+    const created = await sessionManager.createSession();
+    await sessionManager.waitForMobile(created.sessionId);
+    const synced = await sessionManager.syncActiveSession();
+    expect(synced).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(daemonRelayManager.isConnected()).toBe(true);
+      expect(verifiedCompanionTokenCount).toBe(1);
+    });
+
+    expect(fs.lstatSync(legacyIdentityPath).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(legacyIdentityPath)).toBe(symlinkTargetPath);
+    expect(fs.readFileSync(symlinkTargetPath, 'utf8')).toBe(targetContent);
+
+    // Verify active_session.json remains 0600 metadata-only with no private key material
+    const activeSessionContents = fs.readFileSync(getActiveSessionFilePath(), 'utf8');
+    const keyBodySnippet = privateKeyPem.split('\n')[1];
+    expect(fs.statSync(getActiveSessionFilePath()).mode & 0o777).toBe(0o600);
+    expect(activeSessionContents).not.toContain('privateKeyPem');
+    expect(activeSessionContents).not.toContain(keyBodySnippet);
+    expect(activeSessionContents).not.toContain(ISSUED_LAPTOP_TOKEN);
   });
 });
