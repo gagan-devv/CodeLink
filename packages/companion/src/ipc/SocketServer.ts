@@ -9,6 +9,9 @@ import { AuditLogger } from '../audit/AuditLogger';
 import { SessionRecorder } from '../recording/SessionRecorder';
 
 import { DaemonRelayManager } from '../transport/DaemonRelayManager';
+import { sanitizeErrorMessage } from '../security/redactError';
+
+export { sanitizeErrorMessage as sanitizeIpcError } from '../security/redactError';
 
 export interface IpcCommand {
   command:
@@ -36,13 +39,6 @@ export interface IpcResponse {
   ok: boolean;
   data?: unknown;
   error?: string;
-}
-
-export function sanitizeIpcError(message: string): string {
-  return message
-    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, '[REDACTED KEY]')
-    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*/g, '[REDACTED KEY]')
-    .replace(/(?:bearer\s+|token[=:]\s*)[a-zA-Z0-9_\-.+/=]+/gi, 'token=[REDACTED]');
 }
 
 export class SocketServer {
@@ -95,13 +91,13 @@ export class SocketServer {
               const cmd: IpcCommand = JSON.parse(line);
               const res = await this.handleCommand(cmd);
               if (res.error) {
-                res.error = sanitizeIpcError(res.error);
+                res.error = sanitizeErrorMessage(res.error);
               }
               socket.write(JSON.stringify(res) + '\n');
             } catch (err) {
               const res: IpcResponse = {
                 ok: false,
-                error: sanitizeIpcError(err instanceof Error ? err.message : String(err)),
+                error: sanitizeErrorMessage(err instanceof Error ? err.message : String(err)),
               };
               socket.write(JSON.stringify(res) + '\n');
             }
@@ -389,7 +385,7 @@ export class SocketServer {
           if (this.config.isEnabled() && !this.relayManager.hasUsableCredentials()) {
             return {
               ok: false,
-              error: sanitizeIpcError(
+              error: sanitizeErrorMessage(
                 this.relayManager.getStatusDetails().lastError ||
                   'Companion daemon has no signing key in memory; VS Code extension must attach credentials.'
               ),
@@ -399,7 +395,7 @@ export class SocketServer {
         } catch (err) {
           return {
             ok: false,
-            error: sanitizeIpcError(err instanceof Error ? err.message : String(err)),
+            error: sanitizeErrorMessage(err instanceof Error ? err.message : String(err)),
           };
         }
       }

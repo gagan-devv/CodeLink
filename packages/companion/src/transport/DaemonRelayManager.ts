@@ -7,6 +7,9 @@ import { CompanionConfig } from '../service/CompanionConfig';
 import { SessionTable } from '../session/SessionTable';
 import { PairingManager, KeyPair } from '../crypto/PairingManager';
 import { PairedDeviceStore } from '../auth/PairedDeviceStore';
+import { sanitizeErrorMessage } from '../security/redactError';
+
+export { sanitizeErrorMessage };
 
 export interface PersistedSessionMetadata {
   sessionId: string;
@@ -40,18 +43,17 @@ export interface CompanionTokenResponse {
   expiresAt: number; // Unix timestamp in seconds
 }
 
+export interface InMemoryCredential {
+  laptopId: string | null;
+  privateKeyPem: string | null;
+  authUrl: string | null;
+}
+
 class MissingCredentialsError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MissingCredentialsError';
   }
-}
-
-export function sanitizeErrorMessage(message: string): string {
-  return message
-    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, '[REDACTED KEY]')
-    .replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*/g, '[REDACTED KEY]')
-    .replace(/(?:bearer\s+|token[=:]\s*)[a-zA-Z0-9_\-.+/=]+/gi, 'token=[REDACTED]');
 }
 
 export function getCodeLinkDir(): string {
@@ -220,9 +222,7 @@ export async function requestCompanionToken(
 export class DaemonRelayManager {
   private relayClient: RelayClient | null = null;
   private activeSession: PersistedSessionMetadata | null = null;
-  private inMemoryPrivateKeyPem: string | null = null;
-  private inMemoryLaptopId: string | null = null;
-  private inMemoryAuthUrl: string | null = null;
+  private inMemoryCredential: InMemoryCredential | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
   private reconnectBackoffTimer: NodeJS.Timeout | null = null;
   private currentToken: string | null = null;
@@ -272,11 +272,12 @@ export class DaemonRelayManager {
   public hasUsableCredentials(session?: ActiveSessionConfig): boolean {
     const targetSession: ActiveSessionConfig | undefined =
       session ?? this.activeSession ?? undefined;
-    const effectiveLaptopId = targetSession?.laptopId ?? this.inMemoryLaptopId;
+    const cred = this.inMemoryCredential;
+    const effectiveLaptopId = targetSession?.laptopId ?? cred?.laptopId ?? null;
     const effectivePrivateKeyPem =
       targetSession?.privateKeyPem ??
-      (!targetSession?.laptopId || targetSession.laptopId === this.inMemoryLaptopId
-        ? this.inMemoryPrivateKeyPem
+      (!targetSession?.laptopId || targetSession.laptopId === cred?.laptopId
+        ? (cred?.privateKeyPem ?? null)
         : null);
     return Boolean(effectiveLaptopId && effectivePrivateKeyPem);
   }
@@ -341,22 +342,33 @@ export class DaemonRelayManager {
     const incomingLaptopId = session.laptopId ?? identity?.laptopId;
     const incomingAuthUrl = session.authUrl ?? identity?.authUrl;
 
+    const prev = this.inMemoryCredential;
+    let nextKey = prev?.privateKeyPem ?? null;
+    let nextLaptopId = prev?.laptopId ?? null;
+    const nextAuthUrl = incomingAuthUrl ?? prev?.authUrl ?? null;
+
     if (incomingKey) {
-      this.inMemoryPrivateKeyPem = incomingKey;
-      this.inMemoryLaptopId = incomingLaptopId ?? this.inMemoryLaptopId;
+      nextKey = incomingKey;
+      nextLaptopId = incomingLaptopId ?? nextLaptopId;
       this.loggedMissingCredentials = false;
-    } else if (incomingLaptopId && incomingLaptopId !== this.inMemoryLaptopId) {
-      this.inMemoryPrivateKeyPem = null;
-      this.inMemoryLaptopId = incomingLaptopId;
+    } else if (incomingLaptopId && incomingLaptopId !== nextLaptopId) {
+      nextKey = null;
+      nextLaptopId = incomingLaptopId;
     } else if (incomingLaptopId) {
-      this.inMemoryLaptopId = incomingLaptopId;
+      nextLaptopId = incomingLaptopId;
     }
 
-    if (incomingAuthUrl) {
-      this.inMemoryAuthUrl = incomingAuthUrl;
+    if (nextKey !== null || nextLaptopId !== null || nextAuthUrl !== null) {
+      this.inMemoryCredential = {
+        laptopId: nextLaptopId,
+        privateKeyPem: nextKey,
+        authUrl: nextAuthUrl,
+      };
+    } else {
+      this.inMemoryCredential = null;
     }
 
-    const effectiveLaptopId = incomingLaptopId ?? this.inMemoryLaptopId ?? undefined;
+    const effectiveLaptopId = incomingLaptopId ?? nextLaptopId ?? undefined;
     const sanitizedSession: PersistedSessionMetadata = {
       sessionId: session.sessionId,
       ...(session.relayWssUrl !== undefined ? { relayWssUrl: session.relayWssUrl } : {}),
@@ -380,24 +392,33 @@ export class DaemonRelayManager {
   }
 
   public async detachSession(): Promise<void> {
-    this.clearTimers();
+    this.resetCredentialAndConnectionState();
     this.activeSession = null;
-    this.inMemoryPrivateKeyPem = null;
-    this.inMemoryLaptopId = null;
-    this.inMemoryAuthUrl = null;
-    this.currentToken = null;
-    this.tokenExpiresAt = 0;
     this.reconnectAttempts = 0;
     this.lastError = null;
-    this.loggedMissingCredentials = false;
     this.pairingManager?.clearAllPending();
     clearPersistedSession();
+    console.log('[DaemonRelayManager] Detached session and closed relay client.');
+  }
 
+  private disconnectRelayClient(): void {
     if (this.relayClient) {
       this.relayClient.disconnect();
       this.relayClient = null;
     }
-    console.log('[DaemonRelayManager] Detached session and closed relay client.');
+  }
+
+  private resetTokenAndRelayClient(): void {
+    this.disconnectRelayClient();
+    this.currentToken = null;
+    this.tokenExpiresAt = 0;
+  }
+
+  private resetCredentialAndConnectionState(): void {
+    this.clearTimers();
+    this.inMemoryCredential = null;
+    this.loggedMissingCredentials = false;
+    this.resetTokenAndRelayClient();
   }
 
   private clearTimers(): void {
@@ -416,9 +437,10 @@ export class DaemonRelayManager {
       throw new Error('No active session configured to fetch companion token');
     }
 
-    const laptopId = this.activeSession.laptopId || this.inMemoryLaptopId;
-    const privateKeyPem = this.inMemoryPrivateKeyPem;
-    const authUrl = this.activeSession.authUrl || this.inMemoryAuthUrl || this.defaultAuthUrl;
+    const laptopId = this.activeSession.laptopId || this.inMemoryCredential?.laptopId;
+    const privateKeyPem = this.inMemoryCredential?.privateKeyPem;
+    const authUrl =
+      this.activeSession.authUrl || this.inMemoryCredential?.authUrl || this.defaultAuthUrl;
 
     if (!laptopId || !privateKeyPem) {
       throw new MissingCredentialsError(
@@ -496,12 +518,7 @@ export class DaemonRelayManager {
     this.isConnecting = true;
     try {
       if (!this.hasUsableCredentials(this.activeSession)) {
-        if (this.relayClient) {
-          this.relayClient.disconnect();
-          this.relayClient = null;
-        }
-        this.currentToken = null;
-        this.tokenExpiresAt = 0;
+        this.resetTokenAndRelayClient();
         throw new MissingCredentialsError(
           'Awaiting credentials from VS Code extension (no key in memory)'
         );
@@ -510,10 +527,7 @@ export class DaemonRelayManager {
       const tokenResp = await this.fetchFreshToken();
       const relayUrl = this.activeSession.relayWssUrl || tokenResp.relayWss || this.defaultRelayUrl;
 
-      if (this.relayClient) {
-        this.relayClient.disconnect();
-        this.relayClient = null;
-      }
+      this.disconnectRelayClient();
 
       this.relayClient = new RelayClient({
         relayUrl,
@@ -550,12 +564,7 @@ export class DaemonRelayManager {
       this.lastError = sanitized;
       if (err instanceof MissingCredentialsError) {
         this.clearTimers();
-        if (this.relayClient) {
-          this.relayClient.disconnect();
-          this.relayClient = null;
-        }
-        this.currentToken = null;
-        this.tokenExpiresAt = 0;
+        this.resetTokenAndRelayClient();
         if (!this.loggedMissingCredentials) {
           console.warn(`[DaemonRelayManager] ${sanitized}`);
           this.loggedMissingCredentials = true;
@@ -587,16 +596,6 @@ export class DaemonRelayManager {
   }
 
   public async shutdown(): Promise<void> {
-    this.clearTimers();
-    this.inMemoryPrivateKeyPem = null;
-    this.inMemoryLaptopId = null;
-    this.inMemoryAuthUrl = null;
-    this.currentToken = null;
-    this.tokenExpiresAt = 0;
-    this.loggedMissingCredentials = false;
-    if (this.relayClient) {
-      this.relayClient.disconnect();
-      this.relayClient = null;
-    }
+    this.resetCredentialAndConnectionState();
   }
 }
