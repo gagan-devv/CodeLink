@@ -14,25 +14,21 @@ import {
 import sodium from 'libsodium-wrappers';
 import * as net from 'net';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 
 describe('SocketServer', () => {
   let testDir: string;
   let testSock: string;
-  let origHome: string | undefined;
-  let origXdgRuntimeDir: string | undefined;
+  let env: IsolatedTempEnv;
   let server: SocketServer | null = null;
   let pty: PtyManager | null = null;
   let relayManager: DaemonRelayManager | null = null;
 
   beforeEach(() => {
-    origHome = process.env.HOME;
-    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-socket-server-test-'));
+    env = createIsolatedTempEnv('codelink-socket-server-test-');
+    testDir = env.tempHome;
     testSock = path.join(testDir, 'test.sock');
-    process.env.HOME = testDir;
-    process.env.XDG_RUNTIME_DIR = testDir;
   });
 
   afterEach(async () => {
@@ -48,23 +44,7 @@ describe('SocketServer', () => {
       pty = null;
     }
     vi.restoreAllMocks();
-    if (origHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = origHome;
-    }
-    if (origXdgRuntimeDir === undefined) {
-      delete process.env.XDG_RUNTIME_DIR;
-    } else {
-      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
-    }
-    if (fs.existsSync(testDir)) {
-      try {
-        fs.rmSync(testDir, { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }
+    env.cleanup();
   });
 
   async function sendCommand(cmd: unknown): Promise<{ ok: boolean; data?: any; error?: string }> {

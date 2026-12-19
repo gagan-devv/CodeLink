@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
-import * as os from 'os';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import WebSocket, { WebSocketServer } from 'ws';
 import { generateKeyPairSync, createHash, createVerify } from 'crypto';
 import sodium from 'libsodium-wrappers';
@@ -50,18 +50,14 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
   let authRequestCount = 0;
 
   let tempHome: string;
-  let origHome: string | undefined;
-  let origXdgRuntimeDir: string | undefined;
+  let env: IsolatedTempEnv;
 
   beforeEach(async () => {
     await sodium.ready;
     authRequestCount = 0;
 
-    origHome = process.env.HOME;
-    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-daemon-relay-test-'));
-    process.env.HOME = tempHome;
-    process.env.XDG_RUNTIME_DIR = tempHome;
+    env = createIsolatedTempEnv('codelink-daemon-relay-test-');
+    tempHome = env.tempHome;
 
     // Generate RSA key pair for laptop identity
     const rsaKeys = generateKeyPairSync('rsa', {
@@ -223,17 +219,7 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
     await new Promise<void>((resolve) => authServer.close(() => resolve()));
 
     vi.restoreAllMocks();
-    if (origHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = origHome;
-    }
-    if (origXdgRuntimeDir === undefined) {
-      delete process.env.XDG_RUNTIME_DIR;
-    } else {
-      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
-    }
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    env.cleanup();
   });
 
   it('obtains companion token via POST /v1/sessions/:id/companion-token and connects RelayClient', async () => {

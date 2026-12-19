@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
-import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import sodium from 'libsodium-wrappers';
 import { E2EESession, computeEpoch } from './E2EESession';
 import { PairingManager, KeyPair } from './PairingManager';
@@ -24,8 +23,7 @@ describe('FIX 1: Connection Epoch Reconnect & Restore Lifecycle', () => {
   let hostKeyPair: KeyPair;
   let deviceStore: PairedDeviceStore;
   let tempHome: string;
-  let origHome: string | undefined;
-  let origXdgRuntimeDir: string | undefined;
+  let env: IsolatedTempEnv;
 
   beforeAll(async () => {
     await sodium.ready;
@@ -38,27 +36,14 @@ describe('FIX 1: Connection Epoch Reconnect & Restore Lifecycle', () => {
   });
 
   beforeEach(() => {
-    origHome = process.env.HOME;
-    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-epoch-reconnect-test-'));
-    process.env.HOME = tempHome;
-    process.env.XDG_RUNTIME_DIR = tempHome;
+    env = createIsolatedTempEnv('codelink-epoch-reconnect-test-');
+    tempHome = env.tempHome;
     deviceStore = new PairedDeviceStore(path.join(tempHome, 'paired_devices.json'));
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    if (origHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = origHome;
-    }
-    if (origXdgRuntimeDir === undefined) {
-      delete process.env.XDG_RUNTIME_DIR;
-    } else {
-      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
-    }
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    env.cleanup();
   });
 
   it('refuses to accept or send packets if no connection epoch is established', () => {

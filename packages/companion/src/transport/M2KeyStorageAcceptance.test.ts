@@ -2,8 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
-import * as os from 'os';
 import * as path from 'path';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import { createHash, createVerify } from 'crypto';
 import sodium from 'libsodium-wrappers';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -164,11 +164,10 @@ function verifyLaptopV2Signature(
 }
 
 describe('M2 Laptop Key Storage Acceptance Tests', () => {
+  let env: IsolatedTempEnv;
   let tempRoot: string;
   let tempHome: string;
   let tempRuntimeDir: string;
-  let origHome: string | undefined;
-  let origXdgRuntimeDir: string | undefined;
 
   let authServer: http.Server;
   let authPort: number;
@@ -199,16 +198,10 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
   beforeEach(async () => {
     await sodium.ready;
 
-    origHome = process.env.HOME;
-    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-m2-acceptance-'));
-    tempHome = path.join(tempRoot, 'home');
-    tempRuntimeDir = path.join(tempRoot, 'xdg-runtime');
-    fs.mkdirSync(tempHome, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(tempRuntimeDir, { recursive: true, mode: 0o700 });
-
-    process.env.HOME = tempHome;
-    process.env.XDG_RUNTIME_DIR = tempRuntimeDir;
+    env = createIsolatedTempEnv('codelink-m2-acceptance-', { separateRuntimeDir: true });
+    tempRoot = env.rootDir;
+    tempHome = env.tempHome;
+    tempRuntimeDir = env.xdgRuntimeDir;
     homedirState.value = tempHome;
 
     registeredLaptopId = 'laptop-m2-acc-1';
@@ -388,17 +381,7 @@ describe('M2 Laptop Key Storage Acceptance Tests', () => {
 
     vi.restoreAllMocks();
     homedirState.value = '';
-    if (origHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = origHome;
-    }
-    if (origXdgRuntimeDir === undefined) {
-      delete process.env.XDG_RUNTIME_DIR;
-    } else {
-      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
-    }
-    fs.rmSync(tempRoot, { recursive: true, force: true });
+    env.cleanup();
   });
 
   it('(a) full session under temporary HOME writes zero private keys to disk and authenticates from daemon RAM', async () => {

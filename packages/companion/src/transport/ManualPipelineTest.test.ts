@@ -1,9 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
-import * as os from 'os';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import WebSocket, { WebSocketServer } from 'ws';
 import { generateKeyPairSync } from 'crypto';
 import sodium from 'libsodium-wrappers';
@@ -41,17 +40,13 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
   let relayCompanionWs: WebSocket | null = null;
   let relayClientWs: WebSocket | null = null;
   let tempHome: string;
-  let origHome: string | undefined;
-  let origXdgRuntimeDir: string | undefined;
+  let env: IsolatedTempEnv;
 
   beforeEach(async () => {
     await sodium.ready;
 
-    origHome = process.env.HOME;
-    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-manual-pipeline-test-'));
-    process.env.HOME = tempHome;
-    process.env.XDG_RUNTIME_DIR = tempHome;
+    env = createIsolatedTempEnv('codelink-manual-pipeline-test-');
+    tempHome = env.tempHome;
 
     const rsaKeys = generateKeyPairSync('rsa', {
       modulusLength: 2048,
@@ -171,17 +166,7 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
     await new Promise<void>((resolve) => authServer.close(() => resolve()));
 
     vi.restoreAllMocks();
-    if (origHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = origHome;
-    }
-    if (origXdgRuntimeDir === undefined) {
-      delete process.env.XDG_RUNTIME_DIR;
-    } else {
-      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
-    }
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    env.cleanup();
   });
 
   it('runs complete flow: phone connects -> attaches to session -> sends input to real PTY -> PTY executes -> output flows back to phone', async () => {

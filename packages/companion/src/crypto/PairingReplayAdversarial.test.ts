@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
-import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import sodium from 'libsodium-wrappers';
 import { PairingManager, KeyPair } from './PairingManager';
 import { PairedDeviceStore } from '../auth/PairedDeviceStore';
@@ -15,8 +14,7 @@ describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   let hostKeyPair: KeyPair;
   let deviceStore: PairedDeviceStore;
   let tempHome: string;
-  let origHome: string | undefined;
-  let origXdgRuntimeDir: string | undefined;
+  let env: IsolatedTempEnv;
 
   beforeAll(async () => {
     await sodium.ready;
@@ -29,27 +27,14 @@ describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   });
 
   beforeEach(() => {
-    origHome = process.env.HOME;
-    origXdgRuntimeDir = process.env.XDG_RUNTIME_DIR;
-    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-pairing-replay-test-'));
-    process.env.HOME = tempHome;
-    process.env.XDG_RUNTIME_DIR = tempHome;
+    env = createIsolatedTempEnv('codelink-pairing-replay-test-');
+    tempHome = env.tempHome;
     deviceStore = new PairedDeviceStore(path.join(tempHome, 'paired_devices.json'));
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    if (origHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = origHome;
-    }
-    if (origXdgRuntimeDir === undefined) {
-      delete process.env.XDG_RUNTIME_DIR;
-    } else {
-      process.env.XDG_RUNTIME_DIR = origXdgRuntimeDir;
-    }
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    env.cleanup();
   });
 
   it('enforces exact expiration boundary now >= expiresAt on challenge and pending', () => {
