@@ -7,6 +7,7 @@ import { LaptopIdentity } from './LaptopIdentity';
 import { authFetch } from './authClient';
 import { TerminalCompanionClient } from '../terminal/TerminalCompanionClient';
 import { logLine } from '../logger';
+import { safeOverwriteAndUnlinkLegacyIdentity } from './legacyIdentityCleanup';
 
 export type SessionState = 'idle' | 'pending' | 'active' | 'revoked';
 
@@ -207,20 +208,23 @@ export class SessionManager {
   }
 
   public async cleanupLegacyIdentity(): Promise<boolean> {
-    let hasKeyPair = false;
-    if (typeof this.keyManager.hasKeyPair === 'function') {
-      try {
-        hasKeyPair = await this.keyManager.hasKeyPair();
-      } catch {
-        return false;
-      }
-    }
-    if (!hasKeyPair) {
+    if (!(await this.hasStoredKeyPair())) {
       return false;
     }
 
     const legacyIdentityPath = path.join(this.getCodeLinkDir(), 'laptop_identity.json');
-    return this.safeOverwriteAndUnlinkLegacyIdentity(legacyIdentityPath);
+    return safeOverwriteAndUnlinkLegacyIdentity(legacyIdentityPath, logLine);
+  }
+
+  private async hasStoredKeyPair(): Promise<boolean> {
+    if (typeof this.keyManager.hasKeyPair !== 'function') {
+      return false;
+    }
+    try {
+      return await this.keyManager.hasKeyPair();
+    } catch {
+      return false;
+    }
   }
 
   private getCodeLinkDir(): string {
@@ -229,86 +233,6 @@ export class SessionManager {
 
   private getCompanionClient(): TerminalCompanionClient {
     return this.companionClient ?? new TerminalCompanionClient();
-  }
-
-  private safeOverwriteAndUnlinkLegacyIdentity(legacyPath: string): boolean {
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(legacyPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        return false;
-      }
-      logLine(
-        `[WARN] Failed to inspect legacy ~/.codelink/laptop_identity.json (${code ?? 'error'}): ${(err as Error).message}`
-      );
-      return false;
-    }
-
-    if (!stat.isFile()) {
-      logLine(
-        '[WARN] Legacy ~/.codelink/laptop_identity.json is not a regular file; skipping automatic cleanup.'
-      );
-      return false;
-    }
-
-    const noFollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
-    let fd: number | undefined;
-    let closed = false;
-
-    try {
-      fd = fs.openSync(legacyPath, fs.constants.O_RDWR | noFollowFlag);
-      const fdStat = fs.fstatSync(fd);
-      if (!fdStat.isFile()) {
-        logLine(
-          '[WARN] Legacy ~/.codelink/laptop_identity.json is not a regular file; skipping automatic cleanup.'
-        );
-        return false;
-      }
-
-      const totalBytes = Math.max(stat.size, fdStat.size);
-      if (totalBytes > 0) {
-        const chunkSize = Math.min(totalBytes, 64 * 1024);
-        const zeroChunk = Buffer.alloc(chunkSize, 0);
-        let offset = 0;
-        while (offset < totalBytes) {
-          const toWrite = Math.min(chunkSize, totalBytes - offset);
-          const bytesWritten = fs.writeSync(fd, zeroChunk, 0, toWrite, offset);
-          if (bytesWritten <= 0) {
-            throw new Error('Zero or negative write while overwriting legacy identity file');
-          }
-          offset += bytesWritten;
-        }
-      }
-
-      fs.fsyncSync(fd);
-      fs.closeSync(fd);
-      closed = true;
-
-      fs.unlinkSync(legacyPath);
-      logLine(
-        '[INFO] Overwrote and removed legacy plaintext ~/.codelink/laptop_identity.json (canonical keypair is stored in VS Code SecretStorage).'
-      );
-      return true;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') {
-        return false;
-      }
-      logLine(
-        `[WARN] Could not remove legacy ~/.codelink/laptop_identity.json (${code ?? 'error'}): ${(err as Error).message}`
-      );
-      return false;
-    } finally {
-      if (fd !== undefined && !closed) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // ignore close error
-        }
-      }
-    }
   }
 
   private async syncCompanionSession(session: ActiveSession): Promise<void> {
@@ -320,15 +244,7 @@ export class SessionManager {
       fs.chmodSync(codelinkDir, 0o700);
 
       const keyPair = await this.keyManager.getOrCreateKeyPair();
-
-      let hasStoredKeyPair = false;
-      if (typeof this.keyManager.hasKeyPair === 'function') {
-        try {
-          hasStoredKeyPair = await this.keyManager.hasKeyPair();
-        } catch {
-          hasStoredKeyPair = false;
-        }
-      }
+      const hasStoredKeyPair = await this.hasStoredKeyPair();
 
       const hasCanonicalKeyPair =
         typeof keyPair?.privateKeyPem === 'string' &&
@@ -338,7 +254,10 @@ export class SessionManager {
         hasStoredKeyPair;
 
       if (hasCanonicalKeyPair) {
-        this.safeOverwriteAndUnlinkLegacyIdentity(path.join(codelinkDir, 'laptop_identity.json'));
+        safeOverwriteAndUnlinkLegacyIdentity(
+          path.join(codelinkDir, 'laptop_identity.json'),
+          logLine
+        );
       }
 
       const authUrl = this.getAuthUrl();
