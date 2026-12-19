@@ -8,10 +8,20 @@ import { PairedDeviceStore } from '../auth/PairedDeviceStore';
 import { AuditLogger } from '../audit/AuditLogger';
 import { SessionRecorder } from '../recording/SessionRecorder';
 
-import { DaemonRelayManager } from '../transport/DaemonRelayManager';
+import {
+  AWAITING_CREDENTIALS_ERROR,
+  DaemonRelayManager,
+  MissingCredentialsError,
+} from '../transport/DaemonRelayManager';
 import { sanitizeErrorMessage } from '../security/redactError';
 
 export { sanitizeErrorMessage as sanitizeIpcError } from '../security/redactError';
+
+export const IPC_ERROR_CODES = {
+  MISSING_CREDENTIALS: 'MISSING_CREDENTIALS',
+} as const;
+
+export type IpcErrorCode = (typeof IPC_ERROR_CODES)[keyof typeof IPC_ERROR_CODES];
 
 export interface IpcCommand {
   command:
@@ -39,6 +49,7 @@ export interface IpcResponse {
   ok: boolean;
   data?: unknown;
   error?: string;
+  errorCode?: IpcErrorCode;
 }
 
 export class SocketServer {
@@ -385,9 +396,9 @@ export class SocketServer {
           if (this.config.isEnabled() && !this.relayManager.hasUsableCredentials()) {
             return {
               ok: false,
+              errorCode: IPC_ERROR_CODES.MISSING_CREDENTIALS,
               error: sanitizeErrorMessage(
-                this.relayManager.getStatusDetails().lastError ||
-                  'Companion daemon has no signing key in memory; VS Code extension must attach credentials.'
+                this.relayManager.getStatusDetails().lastError || AWAITING_CREDENTIALS_ERROR
               ),
             };
           }
@@ -395,6 +406,9 @@ export class SocketServer {
         } catch (err) {
           return {
             ok: false,
+            ...(err instanceof MissingCredentialsError
+              ? { errorCode: IPC_ERROR_CODES.MISSING_CREDENTIALS }
+              : {}),
             error: sanitizeErrorMessage(err instanceof Error ? err.message : String(err)),
           };
         }

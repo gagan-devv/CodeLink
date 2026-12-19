@@ -28,14 +28,6 @@ export interface ActiveSessionConfig {
   updatedAt?: number;
 }
 
-export interface LaptopIdentityConfig {
-  laptopId: string;
-  privateKeyPem: string;
-  publicKeyPem?: string;
-  authUrl?: string;
-  updatedAt?: number;
-}
-
 export interface CompanionTokenResponse {
   companionToken: string;
   sessionId: string;
@@ -49,7 +41,10 @@ export interface InMemoryCredential {
   authUrl: string | null;
 }
 
-class MissingCredentialsError extends Error {
+export const AWAITING_CREDENTIALS_ERROR =
+  'Awaiting credentials from VS Code extension (no key in memory)';
+
+export class MissingCredentialsError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MissingCredentialsError';
@@ -100,17 +95,16 @@ export function loadPersistedSession(): PersistedSessionMetadata | null {
   return null;
 }
 
-export function loadPersistedIdentity(): LaptopIdentityConfig | null {
-  const filePath = getLaptopIdentityFilePath();
-  try {
-    if (fs.existsSync(filePath)) {
-      const raw = fs.readFileSync(filePath, 'utf8');
-      return JSON.parse(raw) as LaptopIdentityConfig;
-    }
-  } catch {
-    // ignore parse/read errors
-  }
-  return null;
+export function sanitizeSessionMetadata(
+  session: PersistedSessionMetadata | ActiveSessionConfig
+): PersistedSessionMetadata {
+  return {
+    sessionId: session.sessionId,
+    ...(session.relayWssUrl !== undefined ? { relayWssUrl: session.relayWssUrl } : {}),
+    ...(session.authUrl !== undefined ? { authUrl: session.authUrl } : {}),
+    ...(session.laptopId !== undefined ? { laptopId: session.laptopId } : {}),
+    updatedAt: session.updatedAt ?? Date.now(),
+  };
 }
 
 export function savePersistedSession(
@@ -126,13 +120,7 @@ export function savePersistedSession(
       // ignore if not owner
     }
   }
-  const sanitized: PersistedSessionMetadata = {
-    sessionId: session.sessionId,
-    ...(session.relayWssUrl !== undefined ? { relayWssUrl: session.relayWssUrl } : {}),
-    ...(session.authUrl !== undefined ? { authUrl: session.authUrl } : {}),
-    ...(session.laptopId !== undefined ? { laptopId: session.laptopId } : {}),
-    updatedAt: session.updatedAt ?? Date.now(),
-  };
+  const sanitized = sanitizeSessionMetadata(session);
   const filePath = getActiveSessionFilePath();
   fs.writeFileSync(filePath, JSON.stringify(sanitized, null, 2), {
     mode: 0o600,
@@ -312,7 +300,7 @@ export class DaemonRelayManager {
 
     if (!this.hasUsableCredentials(session)) {
       this.clearTimers();
-      this.lastError = 'Awaiting credentials from VS Code extension (no key in memory)';
+      this.lastError = AWAITING_CREDENTIALS_ERROR;
       if (!this.loggedMissingCredentials) {
         console.warn(
           `[DaemonRelayManager] Persisted session ${session.sessionId} found, but no signing credential is in memory; waiting for VS Code extension to attach.`
@@ -326,10 +314,7 @@ export class DaemonRelayManager {
     return true;
   }
 
-  public async attachSession(
-    session: ActiveSessionConfig,
-    identity?: LaptopIdentityConfig
-  ): Promise<void> {
+  public async attachSession(session: ActiveSessionConfig): Promise<void> {
     this.warnIfLegacyIdentityExists();
 
     if (this.activeSession && this.activeSession.sessionId !== session.sessionId) {
@@ -338,9 +323,9 @@ export class DaemonRelayManager {
       this.tokenExpiresAt = 0;
     }
 
-    const incomingKey = session.privateKeyPem ?? identity?.privateKeyPem;
-    const incomingLaptopId = session.laptopId ?? identity?.laptopId;
-    const incomingAuthUrl = session.authUrl ?? identity?.authUrl;
+    const incomingKey = session.privateKeyPem;
+    const incomingLaptopId = session.laptopId;
+    const incomingAuthUrl = session.authUrl;
 
     const prev = this.inMemoryCredential;
     let nextKey = prev?.privateKeyPem ?? null;
@@ -369,13 +354,13 @@ export class DaemonRelayManager {
     }
 
     const effectiveLaptopId = incomingLaptopId ?? nextLaptopId ?? undefined;
-    const sanitizedSession: PersistedSessionMetadata = {
+    const sanitizedSession = sanitizeSessionMetadata({
       sessionId: session.sessionId,
-      ...(session.relayWssUrl !== undefined ? { relayWssUrl: session.relayWssUrl } : {}),
-      ...(incomingAuthUrl !== undefined ? { authUrl: incomingAuthUrl } : {}),
-      ...(effectiveLaptopId !== undefined ? { laptopId: effectiveLaptopId } : {}),
-      updatedAt: session.updatedAt ?? Date.now(),
-    };
+      relayWssUrl: session.relayWssUrl,
+      authUrl: incomingAuthUrl,
+      laptopId: effectiveLaptopId,
+      updatedAt: session.updatedAt,
+    });
     this.activeSession = sanitizedSession;
 
     // Persist sanitized session metadata only (never privateKeyPem)
@@ -443,9 +428,7 @@ export class DaemonRelayManager {
       this.activeSession.authUrl || this.inMemoryCredential?.authUrl || this.defaultAuthUrl;
 
     if (!laptopId || !privateKeyPem) {
-      throw new MissingCredentialsError(
-        'Awaiting credentials from VS Code extension (no key in memory)'
-      );
+      throw new MissingCredentialsError(AWAITING_CREDENTIALS_ERROR);
     }
 
     const resp = await requestCompanionToken(
@@ -519,9 +502,7 @@ export class DaemonRelayManager {
     try {
       if (!this.hasUsableCredentials(this.activeSession)) {
         this.resetTokenAndRelayClient();
-        throw new MissingCredentialsError(
-          'Awaiting credentials from VS Code extension (no key in memory)'
-        );
+        throw new MissingCredentialsError(AWAITING_CREDENTIALS_ERROR);
       }
 
       const tokenResp = await this.fetchFreshToken();
