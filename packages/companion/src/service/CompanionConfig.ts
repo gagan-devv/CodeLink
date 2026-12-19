@@ -11,14 +11,16 @@ export interface CompanionConfigOptions {
   auditLogPath: string;
 }
 
-const DEFAULT_CONFIG: CompanionConfigOptions = {
-  enabled: false, // Explicit opt-in required (default OFF)
-  maxSessions: 8,
-  idleTimeoutMs: 6 * 60 * 60 * 1000, // 6 hours
-  recordingEnabled: false, // OFF by default
-  ringBufferSizeBytes: 1024 * 1024, // 1 MB ring buffer per session
-  auditLogPath: path.join(os.homedir(), '.codelink', 'terminal-audit.log'),
-};
+function getDefaultConfig(): CompanionConfigOptions {
+  return {
+    enabled: false, // Explicit opt-in required (default OFF)
+    maxSessions: 8,
+    idleTimeoutMs: 6 * 60 * 60 * 1000, // 6 hours
+    recordingEnabled: false, // OFF by default
+    ringBufferSizeBytes: 1024 * 1024, // 1 MB ring buffer per session
+    auditLogPath: path.join(os.homedir(), '.codelink', 'terminal-audit.log'),
+  };
+}
 
 export class CompanionConfig {
   private config: CompanionConfigOptions;
@@ -26,19 +28,20 @@ export class CompanionConfig {
 
   constructor(customPath?: string) {
     this.filePath = customPath || path.join(os.homedir(), '.codelink', 'companion-config.json');
-    this.config = { ...DEFAULT_CONFIG };
+    this.config = getDefaultConfig();
     this.load();
   }
 
   private load(): void {
+    const defaults = getDefaultConfig();
     try {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, 'utf8');
         const parsed = JSON.parse(raw);
-        this.config = { ...DEFAULT_CONFIG, ...parsed };
+        this.config = { ...defaults, ...parsed };
       }
     } catch {
-      this.config = { ...DEFAULT_CONFIG };
+      this.config = defaults;
     }
   }
 

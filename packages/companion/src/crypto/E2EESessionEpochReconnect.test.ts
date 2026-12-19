@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import * as path from 'path';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import sodium from 'libsodium-wrappers';
 import { E2EESession, computeEpoch } from './E2EESession';
 import { PairingManager, KeyPair } from './PairingManager';
@@ -20,6 +22,8 @@ import {
 describe('FIX 1: Connection Epoch Reconnect & Restore Lifecycle', () => {
   let hostKeyPair: KeyPair;
   let deviceStore: PairedDeviceStore;
+  let tempHome: string;
+  let env: IsolatedTempEnv;
 
   beforeAll(async () => {
     await sodium.ready;
@@ -32,7 +36,14 @@ describe('FIX 1: Connection Epoch Reconnect & Restore Lifecycle', () => {
   });
 
   beforeEach(() => {
-    deviceStore = new PairedDeviceStore();
+    env = createIsolatedTempEnv('codelink-epoch-reconnect-test-');
+    tempHome = env.tempHome;
+    deviceStore = new PairedDeviceStore(path.join(tempHome, 'paired_devices.json'));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    env.cleanup();
   });
 
   it('refuses to accept or send packets if no connection epoch is established', () => {
@@ -54,7 +65,7 @@ describe('FIX 1: Connection Epoch Reconnect & Restore Lifecycle', () => {
   });
 
   it('(a) pairs, restarts mobile (restored session without epoch), and establishes fresh epoch on attach', async () => {
-    const config = new CompanionConfig();
+    const config = new CompanionConfig(path.join(tempHome, 'companion-config.json'));
     config.setEnabled(true);
     const ptyManager = new PtyManager();
     const sessionTable = new SessionTable(ptyManager);
@@ -264,7 +275,7 @@ describe('FIX 1: Connection Epoch Reconnect & Restore Lifecycle', () => {
     });
 
     // Daemon restarts: new RelayClient instance with empty e2eeSessions map in memory
-    const config = new CompanionConfig();
+    const config = new CompanionConfig(path.join(tempHome, 'companion-config.json'));
     config.setEnabled(true);
     const ptyManager = new PtyManager();
     const sessionTable = new SessionTable(ptyManager);

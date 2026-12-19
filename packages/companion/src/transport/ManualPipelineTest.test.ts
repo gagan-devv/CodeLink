@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
-import * as os from 'os';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import WebSocket, { WebSocketServer } from 'ws';
 import { generateKeyPairSync } from 'crypto';
 import sodium from 'libsodium-wrappers';
@@ -39,9 +39,14 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
 
   let relayCompanionWs: WebSocket | null = null;
   let relayClientWs: WebSocket | null = null;
+  let tempHome: string;
+  let env: IsolatedTempEnv;
 
   beforeEach(async () => {
     await sodium.ready;
+
+    env = createIsolatedTempEnv('codelink-manual-pipeline-test-');
+    tempHome = env.tempHome;
 
     const rsaKeys = generateKeyPairSync('rsa', {
       modulusLength: 2048,
@@ -117,10 +122,7 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
     ptyManager = new PtyManager();
     sessionTable = new SessionTable(ptyManager, { maxSessions: 5 });
 
-    const tempStorePath = path.join(
-      os.tmpdir(),
-      `manual_devices_${Date.now()}_${Math.random().toString(36).slice(2)}.json`
-    );
+    const tempStorePath = path.join(tempHome, 'paired_devices.json');
     deviceStore = new PairedDeviceStore(tempStorePath);
     const phoneKeys = sodium.crypto_kx_keypair();
     deviceStore.addDevice({
@@ -153,13 +155,18 @@ describe('Manual E2E Pipeline: Client -> Relay -> Companion -> PTY -> Client', (
     }
     if (relayCompanionWs) {
       relayCompanionWs.close();
+      relayCompanionWs = null;
     }
     if (relayClientWs) {
       relayClientWs.close();
+      relayClientWs = null;
     }
     await new Promise<void>((resolve) => relayWss.close(() => resolve()));
     await new Promise<void>((resolve) => relayHttpServer.close(() => resolve()));
     await new Promise<void>((resolve) => authServer.close(() => resolve()));
+
+    vi.restoreAllMocks();
+    env.cleanup();
   });
 
   it('runs complete flow: phone connects -> attaches to session -> sends input to real PTY -> PTY executes -> output flows back to phone', async () => {

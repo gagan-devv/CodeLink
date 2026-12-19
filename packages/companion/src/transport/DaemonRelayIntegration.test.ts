@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as fs from 'fs';
 import * as http from 'http';
 import * as net from 'net';
 import * as path from 'path';
-import * as os from 'os';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import WebSocket, { WebSocketServer } from 'ws';
 import { generateKeyPairSync, createHash, createVerify } from 'crypto';
 import sodium from 'libsodium-wrappers';
@@ -18,7 +19,10 @@ import { PairingManager, KeyPair } from '../crypto/PairingManager';
 import { PairedDeviceStore } from '../auth/PairedDeviceStore';
 import {
   DaemonRelayManager,
-  requestCompanionToken,
+  getActiveSessionFilePath,
+  getCodeLinkDir,
+  getLaptopIdentityFilePath,
+  loadPersistedSession,
 } from './DaemonRelayManager';
 
 describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
@@ -43,9 +47,17 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
   let relayCompanionWs: WebSocket | null = null;
   let relayClientWs: WebSocket | null = null;
   let companionTokenReceivedAtRelay = '';
+  let authRequestCount = 0;
+
+  let tempHome: string;
+  let env: IsolatedTempEnv;
 
   beforeEach(async () => {
     await sodium.ready;
+    authRequestCount = 0;
+
+    env = createIsolatedTempEnv('codelink-daemon-relay-test-');
+    tempHome = env.tempHome;
 
     // Generate RSA key pair for laptop identity
     const rsaKeys = generateKeyPairSync('rsa', {
@@ -59,6 +71,7 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
 
     // Start Fake Auth HTTP Server
     authServer = http.createServer((req, res) => {
+      authRequestCount++;
       if (req.method === 'POST' && req.url?.startsWith('/v1/sessions/') && req.url.endsWith('/companion-token')) {
         const reqLaptopId = req.headers['x-laptop-id'] as string;
         const reqSig = req.headers['x-laptop-sig'] as string;
@@ -167,7 +180,7 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
 
     ptyManager = new PtyManager();
     sessionTable = new SessionTable(ptyManager, { maxSessions: 5 });
-    const tempStorePath = path.join(os.tmpdir(), `test_devices_${Date.now()}_${Math.random().toString(36).slice(2)}.json`);
+    const tempStorePath = path.join(tempHome, 'paired_devices.json');
     deviceStore = new PairedDeviceStore(tempStorePath);
     deviceStore.addDevice({
       deviceId: 'remote-client',
@@ -188,19 +201,25 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await daemonRelayManager.shutdown();
     await sessionTable.closeAll();
 
     if (relayCompanionWs) {
       relayCompanionWs.close();
+      relayCompanionWs = null;
     }
     if (relayClientWs) {
       relayClientWs.close();
+      relayClientWs = null;
     }
 
     await new Promise<void>((resolve) => relayWss.close(() => resolve()));
     await new Promise<void>((resolve) => relayHttpServer.close(() => resolve()));
     await new Promise<void>((resolve) => authServer.close(() => resolve()));
+
+    vi.restoreAllMocks();
+    env.cleanup();
   });
 
   it('obtains companion token via POST /v1/sessions/:id/companion-token and connects RelayClient', async () => {
@@ -328,5 +347,158 @@ describe('Daemon-to-Relay Wiring Integration (Phase 6)', () => {
       console.error = origError;
       console.warn = origWarn;
     }
+  });
+
+  it('preserves key in RAM across enable -> autoAttachIfAvailable() without writing privateKeyPem to disk', async () => {
+    const sessionId = 'sess-enable-autoattach';
+    config.setEnabled(false);
+
+    await daemonRelayManager.attachSession({
+      sessionId,
+      relayWssUrl: `ws://127.0.0.1:${relayPort}`,
+      authUrl: `http://127.0.0.1:${authPort}`,
+      laptopId,
+      privateKeyPem,
+    });
+
+    expect(daemonRelayManager.isConnected()).toBe(false);
+    expect((daemonRelayManager.getActiveSession() as any)?.privateKeyPem).toBeUndefined();
+
+    // Verify disk state under tempHome: metadata-only active_session.json (0600), no laptop_identity.json
+    const dirStat = fs.statSync(getCodeLinkDir());
+    expect(dirStat.mode & 0o777).toBe(0o700);
+    const activeSessionPath = getActiveSessionFilePath();
+    expect(fs.existsSync(activeSessionPath)).toBe(true);
+    expect(fs.statSync(activeSessionPath).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(getLaptopIdentityFilePath())).toBe(false);
+
+    const rawOnDisk = fs.readFileSync(activeSessionPath, 'utf8');
+    expect(rawOnDisk).not.toContain('privateKeyPem');
+    expect(rawOnDisk).not.toContain('BEGIN PRIVATE KEY');
+    const parsedOnDisk = JSON.parse(rawOnDisk);
+    expect(Object.keys(parsedOnDisk).sort()).toEqual(
+      ['authUrl', 'laptopId', 'relayWssUrl', 'sessionId', 'updatedAt'].sort()
+    );
+
+    // Enable and auto-attach using only in-memory key
+    config.setEnabled(true);
+    const attached = await daemonRelayManager.autoAttachIfAvailable();
+    expect(attached).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(daemonRelayManager.isConnected()).toBe(true);
+    });
+    expect(companionTokenReceivedAtRelay).toBe(`fake-jwt-companion-token-for-${sessionId}`);
+  });
+
+  it('clears previous inMemoryPrivateKeyPem and disconnects old RelayClient when attachSession receives a different laptopId without a key', async () => {
+    // First connect session s1 with laptopId
+    await daemonRelayManager.attachSession({
+      sessionId: 'sess-laptop-a',
+      relayWssUrl: `ws://127.0.0.1:${relayPort}`,
+      authUrl: `http://127.0.0.1:${authPort}`,
+      laptopId,
+      privateKeyPem,
+    });
+    expect(daemonRelayManager.hasUsableCredentials()).toBe(true);
+    await vi.waitFor(() => {
+      expect(daemonRelayManager.isConnected()).toBe(true);
+    });
+    expect(authRequestCount).toBe(1);
+
+    // Attaching with a different laptopId and no privateKeyPem must drop the old key and disconnect RelayClient
+    await daemonRelayManager.attachSession({
+      sessionId: 'sess-laptop-b',
+      relayWssUrl: `ws://127.0.0.1:${relayPort}`,
+      authUrl: `http://127.0.0.1:${authPort}`,
+      laptopId: 'laptop-B',
+    });
+
+    expect(daemonRelayManager.hasUsableCredentials()).toBe(false);
+    expect(daemonRelayManager.isConnected()).toBe(false);
+    expect(daemonRelayManager.getStatusDetails().activeSessionId).toBe('sess-laptop-b');
+    expect(daemonRelayManager.getStatusDetails().lastError).toContain(
+      'Awaiting credentials from VS Code extension'
+    );
+    expect(authRequestCount).toBe(1);
+    expect((daemonRelayManager as any).reconnectBackoffTimer).toBeNull();
+  });
+
+  it('degrades cleanly without backoff loop when autoAttachIfAvailable() has no key in memory and ignores legacy laptop_identity.json', async () => {
+    const codelinkDir = getCodeLinkDir();
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+
+    // Simulate persisted active_session.json (including a legacy privateKeyPem field that must be discarded)
+    fs.writeFileSync(
+      getActiveSessionFilePath(),
+      JSON.stringify({
+        sessionId: 'sess-after-reboot',
+        relayWssUrl: `ws://127.0.0.1:${relayPort}`,
+        authUrl: `http://127.0.0.1:${authPort}`,
+        laptopId,
+        privateKeyPem: 'LEGACY_SHOULD_BE_IGNORED',
+        updatedAt: Date.now(),
+      }),
+      { mode: 0o600 }
+    );
+
+    // Simulate legacy laptop_identity.json on disk
+    const legacyIdentityPath = getLaptopIdentityFilePath();
+    fs.writeFileSync(
+      legacyIdentityPath,
+      JSON.stringify({ laptopId, privateKeyPem }),
+      { mode: 0o600 }
+    );
+
+    const loaded = loadPersistedSession();
+    expect(loaded).not.toBeNull();
+    expect((loaded as any).privateKeyPem).toBeUndefined();
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers();
+
+    const attached = await daemonRelayManager.autoAttachIfAvailable();
+    expect(attached).toBe(false);
+    expect(daemonRelayManager.isConnected()).toBe(false);
+    expect(daemonRelayManager.getStatusDetails().lastError).toBe(
+      'Awaiting credentials from VS Code extension (no key in memory)'
+    );
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Deprecated plaintext ~/.codelink/laptop_identity.json detected')
+    );
+
+    // Legacy file must NOT be deleted automatically
+    expect(fs.existsSync(legacyIdentityPath)).toBe(true);
+
+    // Advance timers by 120s and confirm zero auth requests / backoff retries occurred
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(authRequestCount).toBe(0);
+    expect((daemonRelayManager as any).reconnectBackoffTimer).toBeNull();
+  });
+
+  it('clears in-memory credentials on detachSession() and shutdown()', async () => {
+    await daemonRelayManager.attachSession({
+      sessionId: 'sess-clear-ram',
+      relayWssUrl: `ws://127.0.0.1:${relayPort}`,
+      authUrl: `http://127.0.0.1:${authPort}`,
+      laptopId,
+      privateKeyPem,
+    });
+    expect(daemonRelayManager.hasUsableCredentials()).toBe(true);
+
+    await daemonRelayManager.detachSession();
+    expect(daemonRelayManager.hasUsableCredentials()).toBe(false);
+
+    await daemonRelayManager.attachSession({
+      sessionId: 'sess-clear-ram-2',
+      relayWssUrl: `ws://127.0.0.1:${relayPort}`,
+      authUrl: `http://127.0.0.1:${authPort}`,
+      laptopId,
+      privateKeyPem,
+    });
+    expect(daemonRelayManager.hasUsableCredentials()).toBe(true);
+
+    await daemonRelayManager.shutdown();
+    expect(daemonRelayManager.hasUsableCredentials()).toBe(false);
   });
 });

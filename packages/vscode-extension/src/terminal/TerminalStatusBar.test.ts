@@ -1,6 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as os from 'os';
+import { EventEmitter } from 'events';
 
 vi.mock('child_process', () => ({
   spawn: vi.fn(),
@@ -23,6 +25,11 @@ vi.mock('vscode', () => ({
     showWarningMessage: vi.fn(),
     showInformationMessage: vi.fn(),
     showErrorMessage: vi.fn(),
+    showQuickPick: vi.fn(),
+    createOutputChannel: vi.fn(() => ({
+      appendLine: vi.fn(),
+      dispose: vi.fn(),
+    })),
   },
   StatusBarAlignment: { Right: 2 },
 }));
@@ -264,6 +271,221 @@ describe('TerminalStatusBar Launcher Security (Fix B)', () => {
         expect(props[key]).toBeDefined();
         expect(props[key].scope).toBe('machine');
       }
+    });
+  });
+
+  describe('onCompanionReady re-sync callback (M2)', () => {
+    let bars: Array<{ dispose: () => void }> = [];
+    let tempDir: string;
+    let fakeCompanionPath: string;
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+      bars = [];
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codelink-tsb-m2-'));
+      fakeCompanionPath = path.join(tempDir, 'codelink-terminal.js');
+      fs.writeFileSync(fakeCompanionPath, '// fake companion', 'utf8');
+    });
+
+    afterEach(() => {
+      for (const bar of bars) {
+        bar.dispose();
+      }
+      bars = [];
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('invokes onCompanionReady when updateStatus() observes enabled and no activeSessionId, and skips when activeSessionId is already set', async () => {
+      const { TerminalStatusBar } = await import('./TerminalStatusBar');
+      const mockClient = {
+        isDaemonAvailable: vi.fn(async () => true),
+        getStatus: vi
+          .fn()
+          // constructor initial poll: already attached -> must NOT invoke
+          .mockResolvedValueOnce({
+            enabled: true,
+            recordingEnabled: false,
+            maxSessions: 5,
+            activeSessions: 1,
+            uptimeSeconds: 10,
+            activeSessionId: 'sess_already_attached',
+          })
+          // second poll: daemon restarted, enabled & unattached -> MUST invoke
+          .mockResolvedValueOnce({
+            enabled: true,
+            recordingEnabled: false,
+            maxSessions: 5,
+            activeSessions: 0,
+            uptimeSeconds: 1,
+            activeSessionId: null,
+          })
+          // third poll: now attached -> must NOT spam
+          .mockResolvedValueOnce({
+            enabled: true,
+            recordingEnabled: false,
+            maxSessions: 5,
+            activeSessions: 0,
+            uptimeSeconds: 11,
+            activeSessionId: 'sess_reattached',
+          })
+          // fourth poll: disabled & unattached -> must NOT invoke
+          .mockResolvedValueOnce({
+            enabled: false,
+            recordingEnabled: false,
+            maxSessions: 5,
+            activeSessions: 0,
+            uptimeSeconds: 20,
+            activeSessionId: null,
+          }),
+      } as any;
+
+      const onCompanionReady = vi.fn(async () => true);
+      const bar = new TerminalStatusBar(mockClient, onCompanionReady);
+      bars.push(bar);
+
+      // Wait for constructor's initial updateStatus()
+      await vi.waitFor(() => expect(mockClient.getStatus).toHaveBeenCalledTimes(1));
+      expect(onCompanionReady).not.toHaveBeenCalled();
+
+      // Poll 2: enabled & !activeSessionId
+      await bar.updateStatus();
+      expect(onCompanionReady).toHaveBeenCalledTimes(1);
+
+      // Poll 3: activeSessionId present -> no spam
+      await bar.updateStatus();
+      expect(onCompanionReady).toHaveBeenCalledTimes(1);
+
+      // Poll 4: disabled -> no call
+      await bar.updateStatus();
+      expect(onCompanionReady).toHaveBeenCalledTimes(1);
+    });
+
+    it('invokes onCompanionReady when startCompanionDaemon() succeeds', async () => {
+      vi.useFakeTimers();
+      const vscode = await import('vscode');
+      (vscode.workspace as any).isTrusted = true;
+      (vscode.workspace.getConfiguration as any).mockReturnValue({
+        get: vi.fn((key: string, defaultVal?: string) => {
+          if (key === 'terminal.companionPath') return fakeCompanionPath;
+          if (key === 'terminal.nodePath') return 'node';
+          return defaultVal;
+        }),
+        inspect: vi.fn(() => undefined),
+      });
+
+      const fakeChild = Object.assign(new EventEmitter(), {
+        unref: vi.fn(),
+      });
+      (child_process.spawn as any).mockReturnValue(fakeChild);
+
+      const mockClient = {
+        isDaemonAvailable: vi
+          .fn()
+          // constructor poll -> offline
+          .mockResolvedValueOnce(false)
+          // startCompanionDaemon first check -> online
+          .mockResolvedValueOnce(true)
+          // updateStatus inside startCompanionDaemon -> online
+          .mockResolvedValueOnce(true),
+        getStatus: vi.fn(async () => ({
+          enabled: true,
+          recordingEnabled: false,
+          maxSessions: 5,
+          activeSessions: 0,
+          uptimeSeconds: 1,
+          activeSessionId: 'sess_1',
+        })),
+      } as any;
+
+      const onCompanionReady = vi.fn(async () => true);
+      const { TerminalStatusBar } = await import('./TerminalStatusBar');
+      const bar = new TerminalStatusBar(mockClient, onCompanionReady);
+      bars.push(bar);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onCompanionReady).not.toHaveBeenCalled();
+
+      const startPromise = bar.startCompanionDaemon();
+      await vi.advanceTimersByTimeAsync(500);
+      const started = await startPromise;
+
+      expect(started).toBe(true);
+      expect(onCompanionReady).toHaveBeenCalledTimes(1);
+    });
+
+    it('invokes onCompanionReady when enableService() succeeds in showMenu(), and skips when enableService() fails', async () => {
+      const vscode = await import('vscode');
+      const { TerminalStatusBar } = await import('./TerminalStatusBar');
+
+      const mockClient = {
+        isDaemonAvailable: vi.fn(async () => true),
+        getStatus: vi.fn(async () => ({
+          enabled: false,
+          recordingEnabled: false,
+          maxSessions: 5,
+          activeSessions: 0,
+          uptimeSeconds: 5,
+          activeSessionId: null,
+        })),
+        listPendingPairings: vi.fn(async () => []),
+        enableService: vi
+          .fn()
+          .mockResolvedValueOnce({ ok: false, error: 'enable failed' })
+          .mockResolvedValueOnce({ ok: true }),
+      } as any;
+
+      (vscode.window.showQuickPick as any).mockImplementation(async (items: Array<{ label: string }>) =>
+        items.find((i) => i.label.includes('Enable Companion'))
+      );
+
+      const onCompanionReady = vi.fn(async () => true);
+      const bar = new TerminalStatusBar(mockClient, onCompanionReady);
+      bars.push(bar);
+
+      await vi.waitFor(() => expect(mockClient.getStatus).toHaveBeenCalledTimes(1));
+      expect(onCompanionReady).not.toHaveBeenCalled();
+
+      // First attempt: enableService returns { ok: false }
+      await bar.showMenu();
+      expect(mockClient.enableService).toHaveBeenCalledTimes(1);
+      expect(onCompanionReady).not.toHaveBeenCalled();
+
+      // Second attempt: enableService returns { ok: true }
+      await bar.showMenu();
+      expect(mockClient.enableService).toHaveBeenCalledTimes(2);
+      expect(onCompanionReady).toHaveBeenCalledTimes(1);
+    });
+
+    it('catches errors thrown by onCompanionReady non-fatally', async () => {
+      const logger = await import('../logger');
+      const logSpy = vi.spyOn(logger, 'logLine').mockImplementation(() => {});
+      const { TerminalStatusBar } = await import('./TerminalStatusBar');
+
+      const mockClient = {
+        isDaemonAvailable: vi.fn(async () => true),
+        getStatus: vi.fn(async () => ({
+          enabled: true,
+          recordingEnabled: false,
+          maxSessions: 5,
+          activeSessions: 0,
+          uptimeSeconds: 3,
+          activeSessionId: null,
+        })),
+      } as any;
+
+      const onCompanionReady = vi.fn(async () => {
+        throw new Error('sync failed');
+      });
+
+      const bar = new TerminalStatusBar(mockClient, onCompanionReady);
+      bars.push(bar);
+
+      await expect(bar.updateStatus()).resolves.toBeUndefined();
+      expect(onCompanionReady).toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('sync failed'));
+      expect(bar.item.text).toBe('$(terminal) CodeLink Terminal: Ready');
     });
   });
 });

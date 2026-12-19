@@ -193,11 +193,21 @@ async function runDaemon(): Promise<void> {
   await server.start();
   console.log(`[codelink-terminal] Companion daemon running and listening for local commands.`);
 
-  // Auto-attach if active session and identity exist
+  // Auto-attach if active session and in-memory credentials are available
   if (config.isEnabled()) {
-    relayManager.autoAttachIfAvailable().catch((err) => {
-      console.warn('[codelink-terminal] Could not auto-attach to session:', err.message);
-    });
+    relayManager
+      .autoAttachIfAvailable()
+      .then((attached) => {
+        if (!attached) {
+          const lastError = relayManager.getStatusDetails().lastError;
+          if (lastError) {
+            console.log(`[codelink-terminal] Auto-attach deferred: ${lastError}`);
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn('[codelink-terminal] Could not auto-attach to session:', err.message);
+      });
   }
 
   const shutdown = async () => {
@@ -629,6 +639,12 @@ async function main(): Promise<void> {
           console.log(`✓ Attached to session ${sessionId}.`);
         } else {
           console.error('Failed to attach session:', res.error);
+          if (res.error && /no key in memory|signing key|credentials/i.test(res.error)) {
+            console.error(
+              'Hint: Open VS Code with the CodeLink extension active so it can attach laptop credentials over the local IPC socket.'
+            );
+          }
+          process.exitCode = 1;
         }
       } catch (err) {
         console.error('Could not communicate with companion daemon:', err);

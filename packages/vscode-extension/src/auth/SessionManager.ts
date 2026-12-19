@@ -6,6 +6,8 @@ import { KeyManager } from './KeyManager';
 import { LaptopIdentity } from './LaptopIdentity';
 import { authFetch } from './authClient';
 import { TerminalCompanionClient } from '../terminal/TerminalCompanionClient';
+import { logLine } from '../logger';
+import { safeOverwriteAndUnlinkLegacyIdentity } from './legacyIdentityCleanup';
 
 export type SessionState = 'idle' | 'pending' | 'active' | 'revoked';
 
@@ -23,7 +25,8 @@ export class SessionManager {
   constructor(
     private readonly keyManager: KeyManager,
     private laptopId: string,
-    private readonly laptopIdentity?: LaptopIdentity
+    private readonly laptopIdentity?: LaptopIdentity,
+    private readonly companionClient?: TerminalCompanionClient
   ) {}
 
   updateLaptopId(newLaptopId: string): void {
@@ -196,35 +199,70 @@ export class SessionManager {
     setTimeout(() => this._setState('idle'), 1_000);
   }
 
+  public async syncActiveSession(): Promise<boolean> {
+    if (!this._session) {
+      return false;
+    }
+    await this.syncCompanionSession(this._session);
+    return true;
+  }
+
+  public async cleanupLegacyIdentity(): Promise<boolean> {
+    if (!(await this.hasStoredKeyPair())) {
+      return false;
+    }
+
+    const legacyIdentityPath = path.join(this.getCodeLinkDir(), 'laptop_identity.json');
+    return safeOverwriteAndUnlinkLegacyIdentity(legacyIdentityPath, logLine);
+  }
+
+  private async hasStoredKeyPair(): Promise<boolean> {
+    if (typeof this.keyManager.hasKeyPair !== 'function') {
+      return false;
+    }
+    try {
+      return await this.keyManager.hasKeyPair();
+    } catch {
+      return false;
+    }
+  }
+
+  private getCodeLinkDir(): string {
+    return path.join(os.homedir(), '.codelink');
+  }
+
+  private getCompanionClient(): TerminalCompanionClient {
+    return this.companionClient ?? new TerminalCompanionClient();
+  }
+
   private async syncCompanionSession(session: ActiveSession): Promise<void> {
     try {
-      const codelinkDir = path.join(os.homedir(), '.codelink');
+      const codelinkDir = this.getCodeLinkDir();
       if (!fs.existsSync(codelinkDir)) {
         fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
       }
+      fs.chmodSync(codelinkDir, 0o700);
 
       const keyPair = await this.keyManager.getOrCreateKeyPair();
+      const hasStoredKeyPair = await this.hasStoredKeyPair();
+
+      const hasCanonicalKeyPair =
+        typeof keyPair?.privateKeyPem === 'string' &&
+        keyPair.privateKeyPem.length > 0 &&
+        typeof keyPair?.publicKeyPem === 'string' &&
+        keyPair.publicKeyPem.length > 0 &&
+        hasStoredKeyPair;
+
+      if (hasCanonicalKeyPair) {
+        safeOverwriteAndUnlinkLegacyIdentity(
+          path.join(codelinkDir, 'laptop_identity.json'),
+          logLine
+        );
+      }
+
       const authUrl = this.getAuthUrl();
 
-      // Persist laptop identity with secure permissions
-      const identityPath = path.join(codelinkDir, 'laptop_identity.json');
-      fs.writeFileSync(
-        identityPath,
-        JSON.stringify(
-          {
-            laptopId: this.laptopId,
-            privateKeyPem: keyPair.privateKeyPem,
-            publicKeyPem: keyPair.publicKeyPem,
-            authUrl,
-            updatedAt: Date.now(),
-          },
-          null,
-          2
-        ),
-        { mode: 0o600, encoding: 'utf8' }
-      );
-
-      // Persist active session
+      // Persist active session metadata only (never private keys)
       const sessionPath = path.join(codelinkDir, 'active_session.json');
       fs.writeFileSync(
         sessionPath,
@@ -241,9 +279,10 @@ export class SessionManager {
         ),
         { mode: 0o600, encoding: 'utf8' }
       );
+      fs.chmodSync(sessionPath, 0o600);
 
-      // Notify companion daemon if running
-      const companionClient = new TerminalCompanionClient();
+      // Notify companion daemon if running (privateKeyPem delivered solely over 0600 IPC)
+      const companionClient = this.getCompanionClient();
       if (await companionClient.isDaemonAvailable()) {
         await companionClient.sendCommand({
           command: 'attach-session',
@@ -263,11 +302,11 @@ export class SessionManager {
 
   private async cleanupCompanionSession(): Promise<void> {
     try {
-      const sessionPath = path.join(os.homedir(), '.codelink', 'active_session.json');
+      const sessionPath = path.join(this.getCodeLinkDir(), 'active_session.json');
       if (fs.existsSync(sessionPath)) {
         fs.unlinkSync(sessionPath);
       }
-      const companionClient = new TerminalCompanionClient();
+      const companionClient = this.getCompanionClient();
       if (await companionClient.isDaemonAvailable()) {
         await companionClient.sendCommand({
           command: 'detach-session',

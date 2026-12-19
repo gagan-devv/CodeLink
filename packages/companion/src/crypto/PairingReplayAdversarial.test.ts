@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
+import * as path from 'path';
+import { createIsolatedTempEnv, IsolatedTempEnv } from '../testUtils/isolatedEnv';
 import sodium from 'libsodium-wrappers';
 import { PairingManager, KeyPair } from './PairingManager';
 import { PairedDeviceStore } from '../auth/PairedDeviceStore';
@@ -11,6 +13,8 @@ import { E2EESession } from './E2EESession';
 describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   let hostKeyPair: KeyPair;
   let deviceStore: PairedDeviceStore;
+  let tempHome: string;
+  let env: IsolatedTempEnv;
 
   beforeAll(async () => {
     await sodium.ready;
@@ -23,7 +27,14 @@ describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   });
 
   beforeEach(() => {
-    deviceStore = new PairedDeviceStore();
+    env = createIsolatedTempEnv('codelink-pairing-replay-test-');
+    tempHome = env.tempHome;
+    deviceStore = new PairedDeviceStore(path.join(tempHome, 'paired_devices.json'));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    env.cleanup();
   });
 
   it('enforces exact expiration boundary now >= expiresAt on challenge and pending', () => {
@@ -76,7 +87,7 @@ describe('Companion Pairing Replay & Expiry Adversarial Suite', () => {
   });
 
   it('repeated approved status polling does not reset replay sequence counter or overwrite session', async () => {
-    const config = new CompanionConfig();
+    const config = new CompanionConfig(path.join(tempHome, 'companion-config.json'));
     config.setEnabled(true);
     const ptyManager = new PtyManager();
     const sessionTable = new SessionTable(ptyManager);

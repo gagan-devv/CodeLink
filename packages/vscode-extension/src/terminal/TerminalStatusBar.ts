@@ -3,6 +3,7 @@ import * as child_process from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import { TerminalCompanionClient, PendingPairingInfo } from './TerminalCompanionClient';
+import { logLine } from '../logger';
 
 /**
  * Sanitize untrusted client device name to prevent markdown formatting
@@ -181,13 +182,35 @@ export class TerminalStatusBar {
   private statusBarItem: vscode.StatusBarItem;
   private client: TerminalCompanionClient;
   private pollInterval: NodeJS.Timeout | null = null;
+  private syncingCompanionReady = false;
 
-  constructor(client?: TerminalCompanionClient) {
+  constructor(
+    client?: TerminalCompanionClient,
+    private readonly onCompanionReady?: () => Promise<boolean | void> | boolean | void
+  ) {
     this.client = client || new TerminalCompanionClient();
     this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
     this.statusBarItem.command = 'codelink.terminalMenu';
     this.updateStatus();
     this.startPolling();
+  }
+
+  private async notifyCompanionReady(): Promise<void> {
+    if (!this.onCompanionReady || this.syncingCompanionReady) {
+      return;
+    }
+    this.syncingCompanionReady = true;
+    try {
+      await this.onCompanionReady();
+    } catch (err) {
+      logLine(
+        `[WARN] Failed to notify companion ready callback: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    } finally {
+      this.syncingCompanionReady = false;
+    }
   }
 
   public get item(): vscode.StatusBarItem {
@@ -313,6 +336,7 @@ export class TerminalStatusBar {
           clearInterval(checkInterval);
           if (!isSettled) {
             isSettled = true;
+            await this.notifyCompanionReady();
             await this.updateStatus();
             vscode.window.showInformationMessage(
               '✓ CodeLink Terminal companion daemon started successfully.'
@@ -377,6 +401,9 @@ export class TerminalStatusBar {
 
       const status = await this.client.getStatus();
       if (status.enabled) {
+        if (!status.activeSessionId) {
+          await this.notifyCompanionReady();
+        }
         if (status.activeSessions > 0) {
           this.statusBarItem.text = `$(terminal) CodeLink Terminal: Active (${status.activeSessions})`;
           this.statusBarItem.tooltip = `CodeLink Terminal: ${status.activeSessions} active session(s). Click to manage or reclaim control.`;
@@ -537,9 +564,16 @@ export class TerminalStatusBar {
       vscode.window.showInformationMessage('CodeLink Terminal companion service disabled.');
       await this.updateStatus();
     } else if (selected.label.includes('Enable Companion')) {
-      await this.client.enableService();
-      vscode.window.showInformationMessage('CodeLink Terminal companion service enabled.');
-      await this.updateStatus();
+      const res = await this.client.enableService();
+      if (res && res.ok === false) {
+        vscode.window.showErrorMessage(
+          `Failed to enable CodeLink Terminal companion service: ${res.error || 'Unknown error'}`
+        );
+      } else {
+        vscode.window.showInformationMessage('CodeLink Terminal companion service enabled.');
+        await this.notifyCompanionReady();
+        await this.updateStatus();
+      }
     }
   }
 
