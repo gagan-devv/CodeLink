@@ -436,6 +436,7 @@ describe('SessionManager Key-Off-Disk & Companion Sync (M2)', () => {
         timestamp: '1700000000000',
         nonce: '0123456789abcdef0123456789abcdef',
       })),
+      hasKeyPair: vi.fn(async () => true),
       getOrCreateKeyPair: vi.fn(async () => ({
         privateKeyPem: TEST_PRIVATE_KEY,
         publicKeyPem: '-----BEGIN PUBLIC KEY-----\nFAKEPUB\n-----END PUBLIC KEY-----',
@@ -556,13 +557,43 @@ describe('SessionManager Key-Off-Disk & Companion Sync (M2)', () => {
     });
   });
 
-  it('logs a warning when legacy laptop_identity.json exists without deleting or overwriting it', async () => {
-    mockAppendLine.mockClear();
+  it('cleanupLegacyIdentity() zero-overwrites and unlinks regular legacy laptop_identity.json, and is idempotent', async () => {
     const codelinkDir = path.join(tempHome, '.codelink');
     fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
     const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+    const hardlinkPath = path.join(tempRoot, 'legacy_hardlink.json');
+    const legacyContent = JSON.stringify({
+      laptopId: 'old',
+      privateKeyPem: TEST_PRIVATE_KEY,
+    });
+    fs.writeFileSync(legacyPath, legacyContent, { mode: 0o600, encoding: 'utf8' });
+    fs.linkSync(legacyPath, hardlinkPath);
+    const originalByteLen = Buffer.byteLength(legacyContent, 'utf8');
+
+    const cleaned = await sessionManager.cleanupLegacyIdentity();
+    expect(cleaned).toBe(true);
+    expect(fs.existsSync(legacyPath)).toBe(false);
+    expect(fs.readFileSync(hardlinkPath)).toEqual(Buffer.alloc(originalByteLen, 0));
+    expect(mockAppendLine).toHaveBeenCalledWith(
+      '[INFO] Overwrote and removed legacy plaintext ~/.codelink/laptop_identity.json (canonical keypair is stored in VS Code SecretStorage).'
+    );
+
+    // Idempotent second call returns false quietly on ENOENT
+    mockAppendLine.mockClear();
+    const secondCleaned = await sessionManager.cleanupLegacyIdentity();
+    expect(secondCleaned).toBe(false);
+    expect(mockAppendLine).not.toHaveBeenCalled();
+  });
+
+  it('syncActiveSession() zero-overwrites and unlinks legacy laptop_identity.json while writing 0600 active_session.json and sending IPC', async () => {
+    const codelinkDir = path.join(tempHome, '.codelink');
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+    const hardlinkPath = path.join(tempRoot, 'sync_hardlink.json');
     const legacyContent = JSON.stringify({ laptopId: 'old', privateKeyPem: 'legacy-key' });
     fs.writeFileSync(legacyPath, legacyContent, { mode: 0o600, encoding: 'utf8' });
+    fs.linkSync(legacyPath, hardlinkPath);
+    const originalByteLen = Buffer.byteLength(legacyContent, 'utf8');
 
     global.fetch = vi.fn(async () => ({
       ok: true,
@@ -573,12 +604,191 @@ describe('SessionManager Key-Off-Disk & Companion Sync (M2)', () => {
     })) as any;
 
     await sessionManager.waitForMobile('sess_legacy');
-    await sessionManager.syncActiveSession();
+    const synced = await sessionManager.syncActiveSession();
+    expect(synced).toBe(true);
 
-    expect(mockAppendLine).toHaveBeenCalledWith(
-      '[WARN] Legacy plaintext ~/.codelink/laptop_identity.json detected; CodeLink no longer reads or writes private keys to disk. You may safely delete this file.'
+    expect(fs.existsSync(legacyPath)).toBe(false);
+    expect(fs.readFileSync(hardlinkPath)).toEqual(Buffer.alloc(originalByteLen, 0));
+
+    const sessionPath = path.join(codelinkDir, 'active_session.json');
+    expect(fs.existsSync(sessionPath)).toBe(true);
+    expect(fs.statSync(sessionPath).mode & 0o777).toBe(0o600);
+    expect(mockCompanionClient.sendCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ command: 'attach-session' })
     );
-    expect(fs.existsSync(legacyPath)).toBe(true);
+  });
+
+  it('cleanupLegacyIdentity() and syncActiveSession() skip valid symlinks without modifying or unlinking target', async () => {
+    const codelinkDir = path.join(tempHome, '.codelink');
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    const targetFile = path.join(tempRoot, 'outside-target.json');
+    fs.writeFileSync(targetFile, '{"secret":"keep-me"}', 'utf8');
+    const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+    fs.symlinkSync(targetFile, legacyPath);
+
+    const cleaned = await sessionManager.cleanupLegacyIdentity();
+    expect(cleaned).toBe(false);
+    expect(fs.lstatSync(legacyPath).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe('{"secret":"keep-me"}');
+    expect(mockAppendLine).toHaveBeenCalledWith(
+      '[WARN] Legacy ~/.codelink/laptop_identity.json is not a regular file; skipping automatic cleanup.'
+    );
+
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_sym_123' }),
+    })) as any;
+
+    await sessionManager.waitForMobile('sess_sym');
+    const synced = await sessionManager.syncActiveSession();
+    expect(synced).toBe(true);
+    expect(fs.lstatSync(legacyPath).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(targetFile, 'utf8')).toBe('{"secret":"keep-me"}');
+    expect(fs.existsSync(path.join(codelinkDir, 'active_session.json'))).toBe(true);
+    expect(mockCompanionClient.sendCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ command: 'attach-session' })
+    );
+  });
+
+  it('cleanupLegacyIdentity() and syncActiveSession() skip dangling symlinks and directories safely', async () => {
+    const codelinkDir = path.join(tempHome, '.codelink');
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+
+    // Dangling symlink
+    fs.symlinkSync(path.join(tempRoot, 'does-not-exist'), legacyPath);
+    expect(await sessionManager.cleanupLegacyIdentity()).toBe(false);
+    expect(fs.lstatSync(legacyPath).isSymbolicLink()).toBe(true);
+    expect(mockAppendLine).toHaveBeenCalledWith(
+      '[WARN] Legacy ~/.codelink/laptop_identity.json is not a regular file; skipping automatic cleanup.'
+    );
+
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_dang_123' }),
+    })) as any;
+    await sessionManager.waitForMobile('sess_dangling');
+    expect(await sessionManager.syncActiveSession()).toBe(true);
+    expect(fs.lstatSync(legacyPath).isSymbolicLink()).toBe(true);
+
+    // Replace dangling symlink with a directory
+    fs.unlinkSync(legacyPath);
+    fs.mkdirSync(legacyPath, { mode: 0o700 });
+    mockAppendLine.mockClear();
+
+    expect(await sessionManager.cleanupLegacyIdentity()).toBe(false);
+    expect(fs.lstatSync(legacyPath).isDirectory()).toBe(true);
+    expect(mockAppendLine).toHaveBeenCalledWith(
+      '[WARN] Legacy ~/.codelink/laptop_identity.json is not a regular file; skipping automatic cleanup.'
+    );
+    expect(await sessionManager.syncActiveSession()).toBe(true);
+    expect(fs.lstatSync(legacyPath).isDirectory()).toBe(true);
+  });
+
+  it('cleanupLegacyIdentity() returns false quietly when legacy file does not exist (ENOENT)', async () => {
+    const cleaned = await sessionManager.cleanupLegacyIdentity();
+    expect(cleaned).toBe(false);
+    expect(mockAppendLine).not.toHaveBeenCalled();
+  });
+
+  it('handles read-only (0o400) permission errors gracefully without breaking syncActiveSession()', async () => {
+    if (process.getuid?.() === 0) {
+      return;
+    }
+
+    const codelinkDir = path.join(tempHome, '.codelink');
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+    fs.writeFileSync(legacyPath, '{"privateKeyPem":"legacy"}', { mode: 0o600, encoding: 'utf8' });
+    fs.chmodSync(legacyPath, 0o400);
+
+    try {
+      const cleaned = await sessionManager.cleanupLegacyIdentity();
+      expect(cleaned).toBe(false);
+      expect(fs.existsSync(legacyPath)).toBe(true);
+      expect(
+        mockAppendLine.mock.calls.some(
+          (call) =>
+            typeof call[0] === 'string' &&
+            call[0].includes('[WARN] Could not remove legacy ~/.codelink/laptop_identity.json')
+        )
+      ).toBe(true);
+
+      global.fetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Headers(),
+        text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_perm_123' }),
+      })) as any;
+
+      await sessionManager.waitForMobile('sess_perm');
+      const synced = await sessionManager.syncActiveSession();
+      expect(synced).toBe(true);
+      expect(fs.existsSync(path.join(codelinkDir, 'active_session.json'))).toBe(true);
+      expect(mockCompanionClient.sendCommand).toHaveBeenCalledWith(
+        expect.objectContaining({ command: 'attach-session' })
+      );
+    } finally {
+      if (fs.existsSync(legacyPath)) {
+        fs.chmodSync(legacyPath, 0o600);
+      }
+    }
+  });
+
+  it('does NOT wipe legacy laptop_identity.json when SecretStorage lacks canonical keypair or hasKeyPair throws', async () => {
+    const codelinkDir = path.join(tempHome, '.codelink');
+    fs.mkdirSync(codelinkDir, { recursive: true, mode: 0o700 });
+    const legacyPath = path.join(codelinkDir, 'laptop_identity.json');
+    const legacyContent = JSON.stringify({ laptopId: 'old', privateKeyPem: 'legacy-key' });
+    fs.writeFileSync(legacyPath, legacyContent, { mode: 0o600, encoding: 'utf8' });
+
+    // Case 1: hasKeyPair resolves to false
+    vi.mocked(mockKeyManager.hasKeyPair).mockResolvedValueOnce(false);
+    expect(await sessionManager.cleanupLegacyIdentity()).toBe(false);
+    expect(mockKeyManager.getOrCreateKeyPair).not.toHaveBeenCalled();
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyContent);
+
+    // Case 2: hasKeyPair throws during cleanupLegacyIdentity
+    vi.mocked(mockKeyManager.hasKeyPair).mockRejectedValueOnce(new Error('secret backend locked'));
+    await expect(sessionManager.cleanupLegacyIdentity()).resolves.toBe(false);
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyContent);
+
+    // Case 3: syncActiveSession when hasKeyPair resolves to false or throws, or getOrCreateKeyPair returns empty PEM
+    vi.mocked(mockKeyManager.hasKeyPair).mockResolvedValue(false);
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify({ state: 'active', laptopToken: 'tok_no_wipe_123' }),
+    })) as any;
+    await sessionManager.waitForMobile('sess_no_wipe');
+    await Promise.resolve();
+
+    expect(await sessionManager.syncActiveSession()).toBe(true);
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyContent);
+
+    vi.mocked(mockKeyManager.hasKeyPair).mockRejectedValueOnce(new Error('secret backend locked'));
+    expect(await sessionManager.syncActiveSession()).toBe(true);
+    expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyContent);
+    expect(fs.existsSync(path.join(codelinkDir, 'active_session.json'))).toBe(true);
+    expect(mockCompanionClient.sendCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ command: 'attach-session' })
+    );
+
+    vi.mocked(mockKeyManager.hasKeyPair).mockResolvedValueOnce(true);
+    vi.mocked(mockKeyManager.getOrCreateKeyPair).mockResolvedValueOnce({
+      privateKeyPem: '',
+      publicKeyPem: '',
+    });
+    expect(await sessionManager.syncActiveSession()).toBe(true);
     expect(fs.readFileSync(legacyPath, 'utf8')).toBe(legacyContent);
   });
 

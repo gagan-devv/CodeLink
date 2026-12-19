@@ -72,4 +72,40 @@ describe('KeyManager', () => {
     const newKeys = await keyManager.getOrCreateKeyPair();
     expect(newKeys.publicKeyPem).not.toBe(initialKeys.publicKeyPem);
   });
+
+  it('hasKeyPair returns false when SecretStorage is empty without generating or storing keys', async () => {
+    expect(await keyManager.hasKeyPair()).toBe(false);
+    expect(mockSecrets.store).not.toHaveBeenCalled();
+    expect(secretsMap.size).toBe(0);
+  });
+
+  it('hasKeyPair returns false when only one key is present or empty string without storing keys', async () => {
+    secretsMap.set('codelink.rsa.privateKey', 'priv-only');
+    expect(await keyManager.hasKeyPair()).toBe(false);
+
+    secretsMap.clear();
+    secretsMap.set('codelink.rsa.publicKey', 'pub-only');
+    expect(await keyManager.hasKeyPair()).toBe(false);
+
+    secretsMap.set('codelink.rsa.privateKey', '');
+    expect(await keyManager.hasKeyPair()).toBe(false);
+
+    expect(mockSecrets.store).not.toHaveBeenCalled();
+  });
+
+  it('hasKeyPair returns true when both keys are non-empty without mutating SecretStorage', async () => {
+    secretsMap.set('codelink.rsa.privateKey', 'priv-pem');
+    secretsMap.set('codelink.rsa.publicKey', 'pub-pem');
+
+    expect(await keyManager.hasKeyPair()).toBe(true);
+    expect(mockSecrets.store).not.toHaveBeenCalled();
+  });
+
+  it('hasKeyPair returns false after clearKeys()', async () => {
+    await keyManager.getOrCreateKeyPair();
+    expect(await keyManager.hasKeyPair()).toBe(true);
+
+    await keyManager.clearKeys();
+    expect(await keyManager.hasKeyPair()).toBe(false);
+  });
 });

@@ -51,6 +51,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // Session
   const sessionManager = new SessionManager(keyManager, laptopId, laptopIdentity);
   context.subscriptions.push({ dispose: () => sessionManager.dispose() });
+  void sessionManager.cleanupLegacyIdentity();
 
   const fileWatcherRef = { current: null as FileWatcher | null };
 

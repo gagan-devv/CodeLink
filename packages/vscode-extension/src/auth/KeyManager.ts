@@ -24,6 +24,17 @@ export function buildCanonicalRequestString(
 export class KeyManager {
   constructor(private readonly secrets: vscode.SecretStorage) {}
 
+  async hasKeyPair(): Promise<boolean> {
+    const privateKeyPem = await this.secrets.get(PRIVATE_KEY_SECRET);
+    const publicKeyPem = await this.secrets.get(PUBLIC_KEY_SECRET);
+    return (
+      typeof privateKeyPem === 'string' &&
+      privateKeyPem.length > 0 &&
+      typeof publicKeyPem === 'string' &&
+      publicKeyPem.length > 0
+    );
+  }
+
   async getOrCreateKeyPair(): Promise<{ privateKeyPem: string; publicKeyPem: string }> {
     let privateKeyPem = await this.secrets.get(PRIVATE_KEY_SECRET);
     let publicKeyPem = await this.secrets.get(PUBLIC_KEY_SECRET);
