@@ -61,6 +61,7 @@ export interface IpcResponse {
   ok: boolean;
   data?: unknown;
   error?: string;
+  errorCode?: string;
 }
 
 export class TerminalCompanionClient {

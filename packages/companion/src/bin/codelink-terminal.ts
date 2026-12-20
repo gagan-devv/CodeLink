@@ -7,7 +7,7 @@ import sodium from 'libsodium-wrappers';
 import { CompanionConfig } from '../service/CompanionConfig';
 import { PtyManager } from '../pty/PtyManager';
 import { SessionTable } from '../session/SessionTable';
-import { SocketServer, IpcCommand, IpcResponse } from '../ipc/SocketServer';
+import { SocketServer, IpcCommand, IpcResponse, IPC_ERROR_CODES } from '../ipc/SocketServer';
 import {
   PairingManager,
   PairingChallenge,
@@ -102,6 +102,40 @@ async function sendIpcCommand(socketPath: string, cmd: IpcCommand): Promise<IpcR
       reject(new Error('IPC command timed out.'));
     });
   });
+}
+
+export async function executeAttachCommand(
+  socketPath: string,
+  args: string[],
+  sendCommand: (socketPath: string, cmd: IpcCommand) => Promise<IpcResponse> = sendIpcCommand
+): Promise<void> {
+  const sessionId = args[1];
+  if (!sessionId) {
+    console.error('Usage: codelink-terminal attach <sessionId> [relayUrl] [authUrl]');
+    process.exit(1);
+    return;
+  }
+  const relayWssUrl = args[2];
+  const authUrl = args[3];
+  try {
+    const res = await sendCommand(socketPath, {
+      command: 'attach-session',
+      args: { sessionId, relayWssUrl, authUrl },
+    });
+    if (res.ok) {
+      console.log(`✓ Attached to session ${sessionId}.`);
+    } else {
+      console.error('Failed to attach session:', res.error);
+      if (res.errorCode === IPC_ERROR_CODES.MISSING_CREDENTIALS) {
+        console.error(
+          'Hint: Open VS Code with the CodeLink extension active so it can attach laptop credentials over the local IPC socket.'
+        );
+      }
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error('Could not communicate with companion daemon:', err);
+  }
 }
 
 function installSystemdService(): void {
@@ -623,32 +657,7 @@ async function main(): Promise<void> {
     }
 
     case 'attach': {
-      const sessionId = args[1];
-      if (!sessionId) {
-        console.error('Usage: codelink-terminal attach <sessionId> [relayUrl] [authUrl]');
-        process.exit(1);
-      }
-      const relayWssUrl = args[2];
-      const authUrl = args[3];
-      try {
-        const res = await sendIpcCommand(socketPath, {
-          command: 'attach-session',
-          args: { sessionId, relayWssUrl, authUrl },
-        });
-        if (res.ok) {
-          console.log(`✓ Attached to session ${sessionId}.`);
-        } else {
-          console.error('Failed to attach session:', res.error);
-          if (res.error && /no key in memory|signing key|credentials/i.test(res.error)) {
-            console.error(
-              'Hint: Open VS Code with the CodeLink extension active so it can attach laptop credentials over the local IPC socket.'
-            );
-          }
-          process.exitCode = 1;
-        }
-      } catch (err) {
-        console.error('Could not communicate with companion daemon:', err);
-      }
+      await executeAttachCommand(socketPath, args);
       break;
     }
 

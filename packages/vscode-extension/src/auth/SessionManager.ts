@@ -208,12 +208,18 @@ export class SessionManager {
   }
 
   public async cleanupLegacyIdentity(): Promise<boolean> {
+    return this.cleanupLegacyIdentityInDir(this.getCodeLinkDir());
+  }
+
+  private async cleanupLegacyIdentityInDir(codelinkDir: string): Promise<boolean> {
     if (!(await this.hasStoredKeyPair())) {
       return false;
     }
 
-    const legacyIdentityPath = path.join(this.getCodeLinkDir(), 'laptop_identity.json');
-    return safeOverwriteAndUnlinkLegacyIdentity(legacyIdentityPath, logLine);
+    return safeOverwriteAndUnlinkLegacyIdentity(
+      path.join(codelinkDir, 'laptop_identity.json'),
+      logLine
+    );
   }
 
   private async hasStoredKeyPair(): Promise<boolean> {
@@ -244,20 +250,14 @@ export class SessionManager {
       fs.chmodSync(codelinkDir, 0o700);
 
       const keyPair = await this.keyManager.getOrCreateKeyPair();
-      const hasStoredKeyPair = await this.hasStoredKeyPair();
 
-      const hasCanonicalKeyPair =
+      if (
         typeof keyPair?.privateKeyPem === 'string' &&
         keyPair.privateKeyPem.length > 0 &&
         typeof keyPair?.publicKeyPem === 'string' &&
-        keyPair.publicKeyPem.length > 0 &&
-        hasStoredKeyPair;
-
-      if (hasCanonicalKeyPair) {
-        safeOverwriteAndUnlinkLegacyIdentity(
-          path.join(codelinkDir, 'laptop_identity.json'),
-          logLine
-        );
+        keyPair.publicKeyPem.length > 0
+      ) {
+        await this.cleanupLegacyIdentityInDir(codelinkDir);
       }
 
       const authUrl = this.getAuthUrl();

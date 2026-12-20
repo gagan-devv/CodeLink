@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { SocketServer, sanitizeIpcError } from './SocketServer';
+import { SocketServer, sanitizeIpcError, IPC_ERROR_CODES, IpcResponse } from './SocketServer';
 import { CompanionConfig } from '../service/CompanionConfig';
 import { SessionTable } from '../session/SessionTable';
 import { PtyManager } from '../pty/PtyManager';
@@ -7,9 +7,12 @@ import { AuditLogger } from '../audit/AuditLogger';
 import { PairingManager } from '../crypto/PairingManager';
 import { PairedDeviceStore } from '../auth/PairedDeviceStore';
 import {
+  AWAITING_CREDENTIALS_ERROR,
   DaemonRelayManager,
+  MissingCredentialsError,
   getActiveSessionFilePath,
   getLaptopIdentityFilePath,
+  sanitizeSessionMetadata,
 } from '../transport/DaemonRelayManager';
 import sodium from 'libsodium-wrappers';
 import * as net from 'net';
@@ -47,7 +50,7 @@ describe('SocketServer', () => {
     env.cleanup();
   });
 
-  async function sendCommand(cmd: unknown): Promise<{ ok: boolean; data?: any; error?: string }> {
+  async function sendCommand(cmd: unknown): Promise<IpcResponse & { data?: any }> {
     const client = net.createConnection(testSock);
     const responsePromise = new Promise<string>((resolve) => {
       client.on('data', (d) => resolve(d.toString('utf8')));
@@ -367,8 +370,88 @@ describe('SocketServer', () => {
       },
     });
     expect(attachNoKeyResp.ok).toBe(false);
-    expect(attachNoKeyResp.error).toContain('Awaiting credentials from VS Code extension');
+    expect(attachNoKeyResp.errorCode).toBe(IPC_ERROR_CODES.MISSING_CREDENTIALS);
+    expect(attachNoKeyResp.error).toContain(AWAITING_CREDENTIALS_ERROR);
 
     await sessionTable.closeAll();
+  });
+
+  it('sets errorCode MISSING_CREDENTIALS only when attachSession rejects with MissingCredentialsError', async () => {
+    const config = new CompanionConfig(path.join(testDir, 'config.json'));
+    const attachSession = vi
+      .fn()
+      .mockRejectedValueOnce(new MissingCredentialsError('No signing key in RAM'))
+      .mockRejectedValueOnce(new Error('Generic attach failure'));
+
+    const mockRelayManager = {
+      attachSession,
+      hasUsableCredentials: vi.fn(() => false),
+      getStatusDetails: vi.fn(() => ({
+        enabled: true,
+        activeSessionId: null,
+        relayConnected: false,
+        lastError: null,
+      })),
+    } as any;
+
+    server = new SocketServer(
+      testSock,
+      config,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockRelayManager
+    );
+    await server.start();
+
+    const missingResp = await sendCommand({
+      command: 'attach-session',
+      args: { sessionId: 'sess-missing-err' },
+    });
+    expect(missingResp.ok).toBe(false);
+    expect(missingResp.errorCode).toBe(IPC_ERROR_CODES.MISSING_CREDENTIALS);
+    expect(missingResp.error).toContain('No signing key in RAM');
+
+    const genericResp = await sendCommand({
+      command: 'attach-session',
+      args: { sessionId: 'sess-generic-err' },
+    });
+    expect(genericResp.ok).toBe(false);
+    expect(genericResp.errorCode).toBeUndefined();
+    expect(genericResp.error).toContain('Generic attach failure');
+  });
+
+  it('sanitizeSessionMetadata strips privateKeyPem and preserves only allowed metadata fields', () => {
+    const sanitized = sanitizeSessionMetadata({
+      sessionId: 'sess-meta-1',
+      relayWssUrl: 'wss://relay.example.com',
+      authUrl: 'https://auth.example.com',
+      laptopId: 'laptop-meta-1',
+      privateKeyPem: '-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----',
+      updatedAt: 1700000000000,
+    });
+
+    expect(sanitized).toEqual({
+      sessionId: 'sess-meta-1',
+      relayWssUrl: 'wss://relay.example.com',
+      authUrl: 'https://auth.example.com',
+      laptopId: 'laptop-meta-1',
+      updatedAt: 1700000000000,
+    });
+    expect('privateKeyPem' in sanitized).toBe(false);
+    expect(Object.keys(sanitized).sort()).toEqual([
+      'authUrl',
+      'laptopId',
+      'relayWssUrl',
+      'sessionId',
+      'updatedAt',
+    ]);
+
+    const minimal = sanitizeSessionMetadata({ sessionId: 'sess-minimal' });
+    expect(minimal.sessionId).toBe('sess-minimal');
+    expect(typeof minimal.updatedAt).toBe('number');
+    expect(Object.keys(minimal).sort()).toEqual(['sessionId', 'updatedAt']);
   });
 });
